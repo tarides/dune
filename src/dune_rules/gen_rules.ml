@@ -724,7 +724,7 @@ let private_context ~dir components _ctx =
   | `Valid (_, ".binaries" :: rest) -> Memo.return (Bin_layout.gen_rules ~dir rest)
   | `Valid (ctx, ".packages" :: rest) -> Install_layout.gen_rules ctx ~dir rest
   | `Valid (ctx, components) ->
-    let+ lock_rules = Lock_rules.setup_rules ~dir ~components
+    let+ lock_rules = Lock_rules.setup_rules ~dir ~components ~ctx
     and+ pkg_rules = Pkg_rules.setup_rules ctx ~dir ~components in
     let layout_roots =
       match components with
