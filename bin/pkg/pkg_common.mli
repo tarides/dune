@@ -15,7 +15,7 @@ module Version_preference : sig
   val choose : from_arg:t option -> from_context:t option -> t
 end
 
-(** The [_of_lockdir] functions read one field of a lock directory's
+(** The [_of_stanza] functions read one field of a lock directory's
     configuration, falling back to the default when there is none. The
     [_of_workspace] and [repositories_of_lock_dir] forms look the
     configuration up by the lock directory's path first. *)
@@ -24,7 +24,7 @@ val repositories_of_workspace
   :  Workspace.t
   -> Dune_pkg.Pkg_workspace.Repository.t Dune_pkg.Pkg_workspace.Repository.Name.Map.t
 
-val repositories_of_lockdir
+val repositories_of_stanza
   :  Workspace.t
   -> Workspace.Lock_dir.t option
   -> (Loc.t * Dune_pkg.Pkg_workspace.Repository.Name.t) list
@@ -34,11 +34,11 @@ val repositories_of_lock_dir
   -> lock_dir_path:Path.t
   -> (Loc.t * Dune_pkg.Pkg_workspace.Repository.Name.t) list
 
-val constraints_of_lockdir
+val constraints_of_stanza
   :  Workspace.Lock_dir.t option
   -> Dune_lang.Package_dependency.t list
 
-val depopts_of_lockdir : Workspace.Lock_dir.t option -> Package_name.t list
+val depopts_of_stanza : Workspace.Lock_dir.t option -> Package_name.t list
 val find_local_packages : Dune_pkg.Local_package.t Package_name.Map.t Memo.t
 
 module Lock_dirs_arg : sig
