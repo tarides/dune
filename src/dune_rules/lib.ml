@@ -1137,6 +1137,33 @@ let instrumentation_backend instrument_with resolve libname =
            ])
 ;;
 
+module Resolved = struct
+  type deps =
+    { resolved : (Loc.t * lib) list Resolve.t
+    ; selects : Resolved_select.t list
+    ; re_exports : (Loc.t * lib) list Resolve.t
+    }
+
+  type t =
+    { requires : lib list Resolve.t
+    ; pps : lib list Resolve.t
+    ; selects : Resolved_select.t list
+    ; re_exports : lib list Resolve.t
+    }
+
+  let user_written { resolved; selects = _; re_exports } =
+    let open Resolve.O in
+    let+ resolved = resolved
+    and+ re_exports = re_exports in
+    resolved @ re_exports
+    |> List.map ~f:(fun (loc, lib) -> lib, loc)
+    |> Map.of_list_multi
+    |> Map.to_list_map ~f:(fun lib locs ->
+      let loc = List.hd locs in
+      loc, lib)
+  ;;
+end
+
 module Resolve_names : sig
   val find_internal : db -> Lib_name.t -> Status.t Memo.t
   val resolve_lib_id : db -> Lib_id.t -> Status.t Memo.t
@@ -1148,23 +1175,6 @@ module Resolve_names : sig
     -> (Loc.t * Lib_name.t) list
     -> private_deps:private_deps
     -> t list Resolve.Memo.t
-
-  module Resolved : sig
-    type deps =
-      { resolved : (Loc.t * t) list Resolve.t
-      ; selects : Resolved_select.t list
-      ; re_exports : (Loc.t * t) list Resolve.t
-      }
-
-    type t =
-      { requires : lib list Resolve.t
-      ; pps : lib list Resolve.t
-      ; selects : Resolved_select.t list
-      ; re_exports : lib list Resolve.t
-      }
-
-    val user_written : deps -> (Loc.t * lib) list Resolve.t
-  end
 
   val resolve_complex_deps
     :  db
@@ -1214,33 +1224,6 @@ end = struct
           name, project))
       >>| Package.Name.Map.of_list_exn)
   ;;
-
-  module Resolved = struct
-    type deps =
-      { resolved : (Loc.t * t) list Resolve.t
-      ; selects : Resolved_select.t list
-      ; re_exports : (Loc.t * t) list Resolve.t
-      }
-
-    type t =
-      { requires : lib list Resolve.t
-      ; pps : lib list Resolve.t
-      ; selects : Resolved_select.t list
-      ; re_exports : lib list Resolve.t
-      }
-
-    let user_written { resolved; selects = _; re_exports } =
-      let open Resolve.O in
-      let+ resolved = resolved
-      and+ re_exports = re_exports in
-      resolved @ re_exports
-      |> List.map ~f:(fun (loc, lib) -> lib, loc)
-      |> Map.of_list_multi
-      |> Map.to_list_map ~f:(fun lib locs ->
-        let loc = List.hd locs in
-        loc, lib)
-    ;;
-  end
 
   module Resolved_builder : sig
     type t
@@ -2424,34 +2407,30 @@ module DB = struct
     from_findlib context (Findlib.create (Context.name context))
   ;;
 
-  let find_result = function
-    | Status.Found t -> Some t
+  let find_result (result : Status.t) ~even_when_hidden =
+    match result with
+    | Found t -> Some t
+    | Hidden { lib; reason = _; path = _ } when even_when_hidden -> Some lib
     | Ignore | Not_found | Invalid _ | Hidden _ -> None
   ;;
 
   let find t name =
-    let open Memo.O in
-    Resolve_names.find_internal t name >>| find_result
+    Resolve_names.find_internal t name
+    |> Memo.map ~f:(find_result ~even_when_hidden:false)
   ;;
 
   let find_lib_id t lib_id =
-    let open Memo.O in
-    Resolve_names.resolve_lib_id t lib_id >>| find_result
-  ;;
-
-  let find_even_when_hidden_result = function
-    | Status.Found t | Hidden { lib = t; reason = _; path = _ } -> Some t
-    | Ignore | Invalid _ | Not_found -> None
+    Resolve_names.resolve_lib_id t lib_id
+    |> Memo.map ~f:(find_result ~even_when_hidden:false)
   ;;
 
   let find_even_when_hidden t name =
-    let open Memo.O in
-    Resolve_names.find_internal t name >>| find_even_when_hidden_result
+    Resolve_names.find_internal t name |> Memo.map ~f:(find_result ~even_when_hidden:true)
   ;;
 
   let find_lib_id_even_when_hidden t lib_id =
-    let open Memo.O in
-    Resolve_names.resolve_lib_id t lib_id >>| find_even_when_hidden_result
+    Resolve_names.resolve_lib_id t lib_id
+    |> Memo.map ~f:(find_result ~even_when_hidden:true)
   ;;
 
   let resolve_when_exists t (loc, name) =
@@ -2589,7 +2568,7 @@ module DB = struct
             deps
             ~parameters:[]
             ~for_
-          |> Memo.map ~f:Resolve_names.Resolved.user_written)
+          |> Memo.map ~f:Resolved.user_written)
         |> Memo.Lazy.force
       in
       let init = Resolve.Memo.return [] in

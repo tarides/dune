@@ -24,20 +24,39 @@ type t =
   ; requires : Lib.t list Resolve.t
   ; target : Path.Build.t
   ; o_target : Path.Build.t option
-  ; hidden_targets : Path.Build.t list
   ; hidden_deps : Dep.Set.t Action_builder.t
   }
 
 let for_ = Compilation_mode.Ocaml
 
+let obj_dir_flags ~mode obj_dir =
+  let open Command.Args in
+  let dirs = Obj_dir.all_obj_dirs ~mode:(Lib_mode.Ocaml mode) obj_dir in
+  S (List.concat_map dirs ~f:(fun dir -> [ A "-H"; Path (Path.build dir) ]))
+;;
+
+let add_ocaml_rule ~sctx ~obj_dir ~mode ~ocaml args =
+  let kind = Lib_mode.Cm_kind.Ocaml (Mode.cm_kind mode) in
+  let dir = Obj_dir.cm_dir obj_dir kind Public in
+  Ocaml_toolchain.compiler ocaml mode
+  |> Memo.Result.iter ~f:(fun compiler ->
+    Command.run
+      ~sandbox:Sandbox_config.needs_sandboxing
+      ~forbid_action_runner:true
+      (Ok compiler)
+      ~dir:(Path.build dir)
+      ~env:(Ocaml_runtime_env.toolchain sctx ~dir Env.empty)
+      args
+    |> Super_context.add_rule ~dir sctx)
+;;
+
 let build_instance
       ~sctx
       ~obj_dir
       ~mode
-      { module_; args; requires; target; o_target = _; hidden_targets; hidden_deps }
+      ~ocaml:({ Ocaml_toolchain.lib_config; _ } as ocaml)
+      { module_; args; requires; target; o_target; hidden_deps }
   =
-  let ctx = Super_context.context sctx in
-  let* ocaml = Context.ocaml ctx in
   let include_flags =
     let open Action_builder.O in
     let+ requires = Resolve.read requires in
@@ -45,19 +64,16 @@ let build_instance
       ~direct_libs:requires
       ~hidden_libs:[]
       (Ocaml mode)
-      ocaml.lib_config
+      lib_config
   in
-  let dir =
-    let cm_kind = Lib_mode.Cm_kind.Ocaml (Mode.cm_kind mode) in
-    Obj_dir.cm_dir obj_dir cm_kind Public
-  in
-  Ocaml_toolchain.compiler ocaml mode
-  |> Memo.Result.iter ~f:(fun compiler ->
-    [ Command.Args.Dyn include_flags
-    ; S
-        (List.concat_map
-           ~f:(fun dir -> [ Command.Args.A "-H"; Path (Path.build dir) ])
-           (Obj_dir.all_obj_dirs ~mode:(Lib_mode.Ocaml mode) obj_dir))
+  let open Command.Args in
+  add_ocaml_rule
+    ~sctx
+    ~obj_dir
+    ~mode
+    ~ocaml
+    [ Dyn include_flags
+    ; obj_dir_flags ~mode obj_dir
     ; A "-w"
     ; A "-55"
       (* CR-someday art-w: ignore [inlining-impossible] warning,
@@ -68,21 +84,11 @@ let build_instance
         (let open Action_builder.O in
          let+ args = Resolve.read args in
          Command.Args.Deps args)
-    ; Dyn
-        (let open Action_builder.O in
-         let+ hidden_deps = hidden_deps in
-         Command.Args.Hidden_deps hidden_deps)
+    ; Dyn (Action_builder.map hidden_deps ~f:(fun deps -> Hidden_deps deps))
     ; A "-o"
     ; Target target
-    ; Hidden_targets hidden_targets
+    ; Hidden_targets (Option.to_list o_target)
     ]
-    |> Command.run
-         ~sandbox:Sandbox_config.needs_sandboxing
-         ~forbid_action_runner:true
-         (Ok compiler)
-         ~dir:(Path.build dir)
-         ~env:(Ocaml_runtime_env.toolchain sctx ~dir Env.empty)
-    |> Super_context.add_rule ~dir sctx)
 ;;
 
 let lib_archive ~mode lib_info =
@@ -121,53 +127,33 @@ let build_archive ~sctx ~mode ~obj_dir ~lib ~top_sorted_modules ~modules =
         "expected native archive files"
         [ "info", Lib_info.to_dyn Path.Build.to_dyn lib_info ]
   in
-  let dir =
-    let cm_kind = Lib_mode.Cm_kind.Ocaml (mode |> Mode.cm_kind) in
-    Obj_dir.cm_dir obj_dir cm_kind Public
-  in
   let* ocaml = Context.ocaml (Super_context.context sctx) in
-  Ocaml_toolchain.compiler ocaml mode
-  |> Memo.Result.iter ~f:(fun compiler ->
-    [ Command.Args.S
-        (List.concat_map
-           ~f:(fun dir -> [ Command.Args.A "-H"; Path (Path.build dir) ])
-           (Obj_dir.all_obj_dirs ~mode:(Lib_mode.Ocaml mode) obj_dir))
+  let archive_inputs =
+    let open Action_builder.O in
+    let+ top_sorted_modules = top_sorted_modules in
+    let instances =
+      List.filter_map top_sorted_modules ~f:(fun m ->
+        Module_name.Map.find modules (Module.name m))
+    in
+    let cm = List.map instances ~f:(fun { target; _ } -> Path.build target) in
+    let object_files =
+      List.filter_map instances ~f:(fun { o_target; _ } ->
+        Option.map o_target ~f:Path.build)
+    in
+    Command.Args.S [ Deps cm; Hidden_deps (Dep.Set.of_files object_files) ]
+  in
+  add_ocaml_rule
+    ~sctx
+    ~obj_dir
+    ~mode
+    ~ocaml
+    [ obj_dir_flags ~mode obj_dir
     ; A "-a"
-    ; Dyn
-        (let open Action_builder.O in
-         let+ top_sorted_modules = top_sorted_modules in
-         let deps =
-           List.filter_map top_sorted_modules ~f:(fun m ->
-             let name = Module.name m in
-             match Module_name.Map.find modules name with
-             | None -> None
-             | Some inst -> Some (Path.build inst.target))
-         in
-         Command.Args.Deps deps)
-    ; Dyn
-        (let open Action_builder.O in
-         let+ top_sorted_modules = top_sorted_modules in
-         let deps =
-           Dep.Set.of_list
-           @@ List.filter_map top_sorted_modules ~f:(fun m ->
-             let name = Module.name m in
-             match Module_name.Map.find modules name with
-             | Some { o_target = Some o_target; _ } ->
-               Some (Dep.file (Path.build o_target))
-             | None | Some { o_target = None; _ } -> None)
-         in
-         Command.Args.Hidden_deps deps)
+    ; Dyn archive_inputs
     ; A "-o"
     ; Target target
     ; Hidden_targets hidden_targets
     ]
-    |> Command.run
-         ~sandbox:Sandbox_config.needs_sandboxing
-         ~forbid_action_runner:true
-         (Ok compiler)
-         ~dir:(Path.build dir)
-         ~env:(Ocaml_runtime_env.toolchain sctx ~dir Env.empty)
-    |> Super_context.add_rule ~dir sctx)
 ;;
 
 let lib_hidden_deps ~sctx ~kind lib requires =
@@ -223,10 +209,8 @@ let build_modules ~sctx ~obj_dir ~modules_obj_dir ~dep_graph ~mode ~requires ~li
   let kind = Lib_mode.Cm_kind.Ocaml (Mode.cm_kind mode) in
   let ext = Lib_mode.Cm_kind.ext kind in
   let cm_args = Lib.Parameterised.arguments lib |> Resolve.List.map ~f:(get_cm ~kind) in
-  let* { Lib_config.ext_obj; _ } =
-    let+ ocaml = Super_context.context sctx |> Context.ocaml in
-    ocaml.lib_config
-  in
+  let* ocaml = Context.ocaml (Super_context.context sctx) in
+  let { Lib_config.ext_obj; _ } = ocaml.lib_config in
   let lib_hidden_deps =
     Action_builder.memoize "lib-hidden-deps" (lib_hidden_deps ~sctx ~kind lib requires)
   in
@@ -240,7 +224,7 @@ let build_modules ~sctx ~obj_dir ~modules_obj_dir ~dep_graph ~mode ~requires ~li
   in
   Memo.List.fold_left modules ~init:Module_name.Map.empty ~f:(fun acc module_ ->
     let instance =
-      let module_cm = Obj_dir.Module.obj_file modules_obj_dir module_ ~kind ~ext in
+      let cm = Obj_dir.Module.obj_file modules_obj_dir module_ ~kind ~ext in
       let module_cmi =
         Obj_dir.Module.cm_file_exn modules_obj_dir module_ ~kind:(Ocaml Cmi)
       in
@@ -250,11 +234,6 @@ let build_modules ~sctx ~obj_dir ~modules_obj_dir ~dep_graph ~mode ~requires ~li
         match mode with
         | Native -> Some (obj_file ~obj_dir ~kind ~ext:ext_obj unique_name)
         | Byte -> None
-      in
-      let hidden_targets =
-        match mode with
-        | Byte -> []
-        | Native -> [ obj_file ~obj_dir ~kind ~ext:ext_obj unique_name ]
       in
       let hidden_deps =
         let open Action_builder.O in
@@ -268,16 +247,9 @@ let build_modules ~sctx ~obj_dir ~modules_obj_dir ~dep_graph ~mode ~requires ~li
         in
         Dep.Set.union lib_hidden_deps (Dep.Set.of_files (module_cmi :: deps))
       in
-      { module_ = module_cm
-      ; args = cm_args
-      ; requires
-      ; target
-      ; o_target
-      ; hidden_targets
-      ; hidden_deps
-      }
+      { module_ = cm; args = cm_args; requires; target; o_target; hidden_deps }
     in
-    let+ () = build_instance ~sctx ~obj_dir ~mode instance in
+    let+ () = build_instance ~sctx ~obj_dir ~mode ~ocaml instance in
     Module_name.Map.add_exn acc (Module.name module_) instance)
 ;;
 

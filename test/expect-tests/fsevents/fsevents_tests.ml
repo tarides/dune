@@ -68,11 +68,10 @@ let test f =
     let dir = Temp.create Dir ~prefix:"fsevents_dune" ~suffix:"" in
     let old = Sys.getcwd () in
     Sys.chdir (Path.to_string dir);
-    Exn.protect
-      ~f:(fun () -> f finish)
-      ~finally:(fun () ->
-        Sys.chdir old;
-        Temp.destroy Dir dir)
+    Exn.protect ~f ~finally:(fun () ->
+      Sys.chdir old;
+      Temp.destroy Dir dir);
+    finish ()
   in
   let (_ : Thread.t) = Thread.create test () in
   Mutex.protect mutex (fun () ->
@@ -103,9 +102,7 @@ let make_callback sync ~f =
   let state = ref `Looking_start in
   fun events ->
     let is_marker event filename =
-      Event.kind event = File
-      && Filename.basename (Event.path event) = filename
-      && Event.action event = Create
+      Event.kind event = File && Filename.basename (Event.path event) = filename
     in
     let events =
       List.fold_left events ~init:[] ~f:(fun acc event ->
@@ -121,13 +118,14 @@ let make_callback sync ~f =
           if is_marker event end_filename
           then (
             state := `Finish;
-            sync#stop;
             acc)
+          else if is_marker event start_filename
+          then acc
           else event :: acc)
     in
-    match events with
-    | [] -> ()
-    | _ -> List.rev events |> List.iter ~f:(f ~logger:sync#logger)
+    List.rev events |> List.iter ~f:(f ~logger:sync#logger);
+    (* Record the whole batch before stopping wakes the waiting thread. *)
+    if !state = `Finish then sync#stop
 ;;
 
 type test_config =
@@ -141,7 +139,7 @@ let default_test_config cwd =
 ;;
 
 let test_with_multiple_fsevents ~setup ~test:f =
-  test (fun finish ->
+  test (fun () ->
     let cwd = Sys.getcwd () in
     let make_sync t config =
       let logger = Logger.create () in
@@ -209,8 +207,7 @@ let test_with_multiple_fsevents ~setup ~test:f =
      | Error _ -> assert false
      | Ok () -> ());
     Thread.join t;
-    List.iter syncs ~f:(fun c -> Logger.flush c#logger);
-    finish ())
+    List.iter syncs ~f:(fun c -> Logger.flush c#logger))
 ;;
 
 let test_with_operations ?on_event ?exclusion_paths f =
@@ -230,14 +227,14 @@ let%expect_test "file create event" =
   test_with_operations (fun () -> Io.String_path.write_file_exn "./file" "foobar");
   [%expect
     {|
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/file" } |}]
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/file" } |}]
 ;;
 
 let%expect_test "dir create event" =
   test_with_operations (fun () -> ignore (Fpath.mkdir "./blahblah"));
   [%expect
     {|
-    > { action = "Create"; kind = "Dir"; path = "$TESTCASE_ROOT/blahblah" } |}]
+    > { action = Create; kind = Dir; path = "$TESTCASE_ROOT/blahblah" } |}]
 ;;
 
 let%expect_test "move file" =
@@ -246,8 +243,8 @@ let%expect_test "move file" =
     Unix.rename "old" "new");
   [%expect
     {|
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/old" }
-    > { action = "Rename"; kind = "File"; path = "$TESTCASE_ROOT/new" } |}]
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/old" }
+    > { action = Rename; kind = File; path = "$TESTCASE_ROOT/new" } |}]
 ;;
 
 let%expect_test "raise inside callback" =
@@ -268,7 +265,7 @@ let%expect_test "raise inside callback" =
 ;;
 
 let%expect_test "stop before wait_until_stopped" =
-  test (fun finish ->
+  test (fun () ->
     let fsevents =
       Fsevents.create
         ~paths:[ Sys.getcwd () ]
@@ -278,10 +275,9 @@ let%expect_test "stop before wait_until_stopped" =
     let dispatch_queue = Fsevents.Dispatch_queue.create () in
     Fsevents.start fsevents dispatch_queue;
     Fsevents.stop fsevents;
-    (match Fsevents.Dispatch_queue.wait_until_stopped dispatch_queue with
-     | Error _ -> assert false
-     | Ok () -> print_endline "stopped");
-    finish ());
+    match Fsevents.Dispatch_queue.wait_until_stopped dispatch_queue with
+    | Error _ -> assert false
+    | Ok () -> print_endline "stopped");
   [%expect {| stopped |}]
 ;;
 
@@ -298,13 +294,13 @@ let%expect_test "set exclusion paths" =
   run Filename.concat;
   [%expect
     {|
-    > { action = "Create"; kind = "Dir"; path = "$TESTCASE_ROOT/ignored" } |}];
+    > { action = Create; kind = Dir; path = "$TESTCASE_ROOT/ignored" } |}];
   (* but relative paths do not *)
   run (fun _ name -> name);
   [%expect
     {|
-    > { action = "Create"; kind = "Dir"; path = "$TESTCASE_ROOT/ignored" }
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/ignored/old" } |}]
+    > { action = Create; kind = Dir; path = "$TESTCASE_ROOT/ignored" }
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/ignored/old" } |}]
 ;;
 
 let%expect_test "multiple fsevents" =
@@ -322,12 +318,12 @@ let%expect_test "multiple fsevents" =
       Io.String_path.write_file_exn "xxx" "" (* this one is ignored *));
   [%expect
     {|
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/foo/file" }
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/bar/file" } |}]
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/foo/file" }
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/bar/file" } |}]
 ;;
 
 let%expect_test "multiple paths in one fsevents" =
-  test (fun finish ->
+  test (fun () ->
     let cwd = Sys.getcwd () in
     let foo = Filename.concat cwd "foo" in
     let bar = Filename.concat cwd "bar" in
@@ -383,10 +379,9 @@ let%expect_test "multiple paths in one fsevents" =
      | Error _ -> assert false
      | Ok () -> ());
     Thread.join thread;
-    Logger.flush logger;
-    finish ());
+    Logger.flush logger);
   [%expect
     {|
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/foo/file" }
-    > { action = "Create"; kind = "File"; path = "$TESTCASE_ROOT/bar/file" } |}]
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/foo/file" }
+    > { action = Create; kind = File; path = "$TESTCASE_ROOT/bar/file" } |}]
 ;;
