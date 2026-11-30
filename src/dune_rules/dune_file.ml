@@ -119,9 +119,18 @@ type dynamic =
   | Dynamic_include of Loc.t * string
   | Rule_plugin of Rule_plugin.Invocation.t
 
-let parse_stanzas ~file ~(eval : eval) sexps =
+let check_single_env_stanza stanzas =
+  match List.filter_map stanzas ~f:(Stanza.Key.get Dune_env.key) with
+  | [] | [ _ ] -> ()
+  | _ :: second :: _ ->
+    User_error.raise
+      ~loc:second.loc
+      [ Pp.text "The 'env' stanza cannot appear more than once" ]
+;;
+
+let decode_stanzas ~file ~(eval : eval) sexps =
   let warnings = Warning_emit.Bag.create () in
-  let* stanzas =
+  let+ stanzas =
     let context =
       Include_stanza.in_src_file
       @@
@@ -143,40 +152,34 @@ let parse_stanzas ~file ~(eval : eval) sexps =
       ~context
       sexps
   in
-  let rec loop stanzas dynamic env = function
+  stanzas, warnings
+;;
+
+let classify_stanzas ~(eval : eval) stanzas =
+  let rec loop stanzas dynamic = function
     | [] -> List.rev stanzas, List.rev dynamic
     | stanza :: rest ->
       (match Stanza.repr stanza with
-       | Dune_env.T e ->
-         if env
-         then
-           User_error.raise
-             ~loc:e.loc
-             [ Pp.text "The 'env' stanza cannot appear more than once" ]
-         else loop (stanza :: stanzas) dynamic true rest
+       | Dune_env.T _ -> loop (stanza :: stanzas) dynamic rest
        | Stanzas.Dynamic_include.T (loc, file) ->
-         loop stanzas (Dynamic_include (loc, file) :: dynamic) env rest
+         loop stanzas (Dynamic_include (loc, file) :: dynamic) rest
        | Rule_plugin.Invocation.T invocation ->
-         loop stanzas (Rule_plugin invocation :: dynamic) env rest
+         loop stanzas (Rule_plugin invocation :: dynamic) rest
        | _ ->
          (match Mask.keep_stanza eval.mask stanza with
-          | Keep -> loop (stanza :: stanzas) dynamic env rest
-          | Drop -> loop stanzas dynamic env rest
-          | Convert stanza -> loop (stanza :: stanzas) dynamic env rest))
+          | Keep -> loop (stanza :: stanzas) dynamic rest
+          | Drop -> loop stanzas dynamic rest
+          | Convert stanza -> loop (stanza :: stanzas) dynamic rest))
   in
-  let stanzas, dynamic = loop [] [] false stanzas in
-  let+ () = Warning_emit.Bag.emit_all warnings in
-  stanzas, dynamic
+  loop [] [] stanzas
 ;;
 
-let parse sexps ~file ~(eval : eval) =
-  let+ stanzas, dynamic = parse_stanzas sexps ~file ~eval in
-  ( { dir = eval.dir
-    ; project = eval.project
-    ; static_stanzas = stanzas
-    ; stanzas = Memo.Lazy.of_val stanzas
-    }
-  , dynamic )
+let parse_stanzas sexps ~file ~eval =
+  let* stanzas, warnings = decode_stanzas sexps ~file ~eval in
+  check_single_env_stanza stanzas;
+  let result = classify_stanzas ~eval stanzas in
+  let+ () = Warning_emit.Bag.emit_all warnings in
+  result
 ;;
 
 module Make_fold (M : Monad.S) = struct
@@ -379,7 +382,7 @@ module Script = struct
     Path.build generated_dune_file
     |> Io.Untracked.with_lexbuf_from_file ~f:(Dune_lang.Parser.parse ~mode:Many)
     |> List.rev_append from_parent
-    |> parse ~file:(Some file) ~eval
+    |> parse_stanzas ~file:(Some file) ~eval
   ;;
 end
 
@@ -403,25 +406,32 @@ let check_dynamic_stanza =
 ;;
 
 module Eval = struct
-  type script =
-    | Literal of eval * t * dynamic list
-    | Script of Script.t
-
   open Memo.O
+
+  let make_entry ~(eval : eval) (stanzas, dynamic) =
+    let file =
+      { dir = eval.dir
+      ; project = eval.project
+      ; static_stanzas = stanzas
+      ; stanzas = Memo.Lazy.of_val stanzas
+      }
+    in
+    eval, file, dynamic
+  ;;
 
   let context_independent ~eval dune_file =
     let file = Source.Dune_file.path dune_file in
     let static = Source.Dune_file.get_static_sexp dune_file in
     match Source.Dune_file.kind dune_file with
     | Plain ->
-      let+ dune_file, dynamic = parse static ~file ~eval in
-      Literal (eval, dune_file, dynamic)
+      let+ result = parse_stanzas static ~file ~eval in
+      Either.Left (make_entry ~eval result)
     | Ocaml_script ->
       Memo.return
-        (Script
-           { eval
+        (Right
+           { Script.eval
            ; file =
-               (* we can't introduce ocaml syntax with [(sudir ..)] *)
+               (* we can't introduce ocaml syntax with [(subdir ..)] *)
                Option.value_exn file
            ; from_parent = static
            })
@@ -508,44 +518,32 @@ module Eval = struct
 
   let eval dune_files mask =
     let mask = Mask.of_only_packages_mask mask in
-    (* CR-someday rgrinberg: all this evaluation complexity is to share
-       some work in multi context builds. Is it worth it? *)
-    let+ dune_syntax, ocaml_syntax =
+    let+ independent, dependent =
       Appendable_list.to_list_rev dune_files
       |> Memo.parallel_map ~f:(fun (dir, project, dune_file) ->
         let mask = Mask.combine mask (Mask.ignore_promote project) in
         let eval = { dir; project; mask } in
         context_independent ~eval dune_file)
-      >>| List.partition_map ~f:(function
-        | Literal (eval, t, dynamic) -> Left (eval, t, dynamic)
-        | Script s -> Right s)
+      >>| List.partition_map ~f:Fun.id
     in
     fun context ->
-      let+ ocaml_syntax =
-        Memo.parallel_map ocaml_syntax ~f:(fun script ->
-          let+ dune_file, dynamic =
-            Memo.push_stack_frame
-              ~human_readable_description:(fun () ->
-                Pp.textf
-                  "- evaluating dune file %S in OCaml syntax"
-                  (Path.Source.to_string script.file))
-              (fun () -> Script.eval_one ~context script)
-          in
-          script.eval, dune_file, dynamic)
+      let+ dependent =
+        Memo.parallel_map dependent ~f:(fun script ->
+          Memo.push_stack_frame
+            ~human_readable_description:(fun () ->
+              Pp.textf
+                "- evaluating dune file %S in OCaml syntax"
+                (Path.Source.to_string script.file))
+            (fun () -> Script.eval_one ~context script)
+          >>| make_entry ~eval:script.eval)
       in
-      let set_dynamic_stanzas =
-        let registry = registry (List.rev_append dune_syntax ocaml_syntax) in
-        set_dynamic_stanzas ~registry ~context
+      let registry = registry (List.rev_append independent dependent) in
+      let finish (eval, t, dynamic) =
+        set_dynamic_stanzas t ~registry ~context ~eval ~dynamic
       in
-      let ocaml_syntax =
-        List.rev_map ocaml_syntax ~f:(fun (eval, t, dynamic) ->
-          set_dynamic_stanzas t ~eval ~dynamic)
-      in
-      let dune_syntax =
-        List.rev_map dune_syntax ~f:(fun (eval, t, dynamic) ->
-          set_dynamic_stanzas t ~eval ~dynamic)
-      in
-      List.rev_append dune_syntax ocaml_syntax
+      List.rev_append
+        (List.rev_map independent ~f:finish)
+        (List.rev_map dependent ~f:finish)
   ;;
 end
 

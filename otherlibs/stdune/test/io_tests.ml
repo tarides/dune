@@ -89,6 +89,29 @@ let%expect_test "write_fd returns errors without closing the descriptor" =
     |}]
 ;;
 
+let%test_unit "close_both when flushing fails" =
+  if Sys.file_exists "/dev/full"
+  then (
+    let dir = temp_dir ~prefix:"close-both" in
+    let file = Path.relative dir "input" in
+    Io.write_file_exn file "contents";
+    List.iter [ false; true ] ~f:(fun invalidate_input ->
+      let ic = open_in_bin (Path.to_string file) in
+      let oc = open_out_bin "/dev/full" in
+      output_string oc "buffered output";
+      (* Force a second cleanup failure alongside the output flush failure. *)
+      if invalidate_input then Unix.close (Unix.descr_of_in_channel ic);
+      Exn.protect
+        ~finally:(fun () ->
+          close_in_noerr ic;
+          close_out_noerr oc)
+        ~f:(fun () ->
+          match Io.close_both (ic, oc) with
+          | () -> failwith "expected flushing to fail"
+          | exception Sys_error message ->
+            assert (String.equal message "No space left on device"))))
+;;
+
 let with_symlink_sandbox f =
   Temp.with_temp_dir
     ~parent_dir:(Path.of_string (Sys.getcwd ()))
