@@ -59,13 +59,16 @@ commands that compute job slots:
   $ dune trace cat | jq -sr '
   >   [.[] | select(.cat == "process" and .name == "start")
   >    | .args | select(.target_files != null)
-  >    | {target: (.target_files[0] | split("/") | last), job_slots}]
+  >    | {target: (.target_files[0] |
+  >        if contains("/.actions/") then "job_slots probe"
+  >        else split("/") | last end), job_slots}]
   >   | group_by(.target)[]
   >   | "\(.[0].target): \(map(.job_slots) | sort)"'
   default: [1]
-  half: [1,2]
-  run: [1,3]
-  too-many: [1,4]
+  half: [2]
+  job_slots probe: [1,1,1]
+  run: [3]
+  too-many: [4]
 
 A change of the total number of job slots does not re-run the rule or the
 job_slots command:
@@ -102,13 +105,9 @@ dependencies to the rule or trigger a rebuild:
   >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
   > EOF
 
-CR: Expanding job_slots in the rule's action builder adds its inferred
-dependencies to the rule digest, causing both the probe and the rule to re-run.
-
   $ dune build -j 4 ./half
-  job_slots ran
   $ cat _build/default/half
-  1
+  2
 
 When the rule needs to run again, the probe uses the new job limit and any
 updated job_slots command:
@@ -145,6 +144,19 @@ updated job_slots command:
   $ cat _build/default/refresh
   1
 
+Rebuilding again with the same job limit reuses the cached probe result, while
+changing -j (DUNE_JOBS) re-runs the probe:
+
+  $ echo fourth > input
+  $ dune build -j 3 refresh
+  $ cat _build/default/refresh
+  1
+  $ echo fifth > input
+  $ dune build -j 4 refresh
+  refresh probe ran
+  $ cat _build/default/refresh
+  1
+
 Alias rules also ignore changes to job_slots until the rule needs to run again:
 
   $ echo first > alias-input
@@ -176,11 +188,7 @@ Alias rules also ignore changes to job_slots until the rule needs to run again:
   >  (action (bash "echo \"alias action: $DUNE_JOB_SLOTS\"")))
   > EOF
 
-CR: Inferred dependencies from job_slots also invalidate cached alias rules.
-
   $ dune build -j 2 @slot-alias
-  alias probe ran
-  alias action: 1
 
   $ echo second > alias-input
   $ dune build -j 2 @slot-alias
@@ -201,33 +209,27 @@ values are rejected before the rule's action runs:
 
   $ write_slot_rule foo
   $ dune build -j 4 ./bad
-  File "dune", lines 1-4, characters 0-111:
-  1 | (rule
-  2 |  (target bad)
+  File "dune", line 3, characters 12-22:
   3 |  (job_slots (echo foo))
-  4 |  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+                  ^^^^^^^^^^
   Error: The job_slots command must print a positive integer, but it printed
   "foo".
   [1]
 
   $ write_slot_rule 0
   $ dune build -j 4 ./bad
-  File "dune", lines 1-4, characters 0-109:
-  1 | (rule
-  2 |  (target bad)
+  File "dune", line 3, characters 12-20:
   3 |  (job_slots (echo 0))
-  4 |  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+                  ^^^^^^^^
   Error: The job_slots command must print a positive integer, but it printed
   "0".
   [1]
 
   $ write_slot_rule -3
   $ dune build -j 4 ./bad
-  File "dune", lines 1-4, characters 0-110:
-  1 | (rule
-  2 |  (target bad)
+  File "dune", line 3, characters 12-21:
   3 |  (job_slots (echo -3))
-  4 |  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+                  ^^^^^^^^^
   Error: The job_slots command must print a positive integer, but it printed
   "-3".
   [1]
@@ -312,11 +314,247 @@ rule's inputs. Print its directory to stderr so stdout is still a slot count.
   >  (action (bash "echo \"action: $(pwd)\"; test -f rule-input")))
   > EOF
 
-CR: The probe runs in the regular build directory, where it can see the rule's
-input even though the input is not needed for the slot calculation.
-
   $ dune build @sandboxed > sandboxed.log 2>&1
   $ censor < sandboxed.log
-  job_slots: $PWD/_build/default
-  job_slots sees rule-input
-  action: $PWD/_build/.sandbox/$DIGEST/default
+  job_slots: $PWD/_build/.sandbox/$DIGEST1/default
+  action: $PWD/_build/.sandbox/$DIGEST2/default
+
+Dune infers dependencies from the job_slots action, builds them, and stages
+them in the probe sandbox without exposing the enclosing rule's inputs or
+adding them to the enclosing rule's cache key:
+
+  $ echo v1 > rule-input
+  $ cat >probe.ml <<'EOF'
+  > let () =
+  >   if Sys.file_exists "rule-input" then prerr_endline "probe sees rule-input";
+  >   print_endline "2"
+  > EOF
+  $ cat >dune <<'EOF'
+  > (executable
+  >  (name probe)
+  >  (modules probe))
+  > (rule
+  >  (target from-exe)
+  >  (deps rule-input)
+  >  (job_slots (run ./probe.exe))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > (rule
+  >  (target generated-slots)
+  >  (deps slots-src)
+  >  (action (copy %{deps} %{target})))
+  > (rule
+  >  (target from-cat)
+  >  (deps rule-input)
+  >  (job_slots (cat generated-slots))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > EOF
+  $ echo 2 > slots-src
+  $ dune build -j 4 ./from-exe ./from-cat
+  $ cat _build/default/from-exe _build/default/from-cat
+  2
+  2
+
+Changing an inferred dependency of job_slots does not rebuild a cached rule:
+
+  $ cat >probe.ml <<'EOF'
+  > let () =
+  >   if Sys.file_exists "rule-input" then prerr_endline "probe sees rule-input";
+  >   print_endline "3"
+  > EOF
+  $ echo 3 > slots-src
+  $ dune build -j 4 ./from-exe ./from-cat
+  $ dune trace cat | jq -s '
+  >   [.[] | select(.cat == "process" and .name == "start"
+  >                 and .args.target_files != null)] | length'
+  0
+  $ cat _build/default/from-exe _build/default/from-cat
+  2
+  2
+
+Once the enclosing rule has a cache miss, Dune rebuilds the inferred job_slots
+dependencies and uses their updated results:
+
+  $ echo v2 > rule-input
+  $ dune build -j 4 ./from-exe ./from-cat
+  $ cat _build/default/from-exe _build/default/from-cat
+  3
+  3
+
+The compound form of job_slots accepts custom dependencies (including named
+dependencies) in a deps field alongside an action field:
+
+  $ cat >probe.sh <<'EOF'
+  > if [ -e rule-input ]; then
+  >   echo "probe sees rule-input" >&2
+  > fi
+  > cat config
+  > EOF
+  $ echo 2 > config-src
+  $ echo v1 > rule-input
+  $ cat >dune <<'EOF'
+  > (rule
+  >  (target config)
+  >  (deps config-src)
+  >  (action (copy %{deps} %{target})))
+  > (rule
+  >  (target compound)
+  >  (deps rule-input (sandbox always))
+  >  (job_slots
+  >   (deps (:script probe.sh) config)
+  >   (action (run bash %{script})))
+  >  (action
+  >   (with-stdout-to %{target}
+  >    (bash "if [ -e config ]; then echo 'action sees config' >&2; fi; echo $DUNE_JOB_SLOTS"))))
+  > (rule
+  >  (target reversed-order)
+  >  (deps rule-input)
+  >  (job_slots
+  >   (action (bash "cat %{cfg}"))
+  >   (deps (:cfg config)))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > (rule
+  >  (target action-only)
+  >  (job_slots
+  >   (action (echo 3)))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > (rule
+  >  (target using-deps-var)
+  >  (job_slots
+  >   (deps config)
+  >   (action (bash "cat %{deps}")))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > EOF
+  $ dune build -j 4 ./compound ./reversed-order ./action-only ./using-deps-var
+  $ cat _build/default/compound _build/default/reversed-order \
+  >   _build/default/action-only _build/default/using-deps-var
+  2
+  2
+  3
+  2
+
+Changing a custom job_slots dependency does not invalidate a cached rule, and
+takes effect once the enclosing rule needs to run again:
+
+  $ echo 4 > config-src
+  $ dune build -j 4 ./compound ./reversed-order
+  $ dune trace cat | jq -s '
+  >   [.[] | select(.cat == "process" and .name == "start"
+  >                 and .args.target_files != null)] | length'
+  0
+  $ cat _build/default/compound _build/default/reversed-order
+  2
+  2
+
+  $ echo v2 > rule-input
+  $ dune build -j 4 ./compound ./reversed-order
+  $ cat _build/default/compound _build/default/reversed-order
+  4
+  4
+
+Named dependencies are scoped separately between the rule and job_slots:
+
+  $ cat >dune <<'EOF'
+  > (rule
+  >  (target bad-scope-1)
+  >  (deps (:rule_dep rule-input))
+  >  (job_slots (bash "cat %{rule_dep}"))
+  >  (action (with-stdout-to %{target} (cat %{rule_dep}))))
+  > EOF
+  $ dune build ./bad-scope-1
+  File "dune", line 4, characters 23-34:
+  4 |  (job_slots (bash "cat %{rule_dep}"))
+                             ^^^^^^^^^^^
+  Error: Unknown variable %{rule_dep}
+  [1]
+
+  $ cat >dune <<'EOF'
+  > (rule
+  >  (target bad-scope-2)
+  >  (job_slots
+  >   (deps (:slot_dep config-src))
+  >   (action (bash "cat %{slot_dep}")))
+  >  (action (with-stdout-to %{target} (cat %{slot_dep}))))
+  > EOF
+  $ dune build ./bad-scope-2
+  File "dune", line 6, characters 40-51:
+  6 |  (action (with-stdout-to %{target} (cat %{slot_dep}))))
+                                              ^^^^^^^^^^^
+  Error: Unknown variable %{slot_dep}
+  [1]
+
+The compound form requires an action field and reports probe errors at that
+action:
+
+  $ cat >dune <<'EOF'
+  > (rule
+  >  (target missing-action)
+  >  (job_slots
+  >   (deps config-src))
+  >  (action (with-stdout-to %{target} (echo ok))))
+  > EOF
+  $ dune build ./missing-action
+  File "dune", lines 3-4, characters 1-32:
+  3 |  (job_slots
+  4 |   (deps config-src))
+  Error: Field "action" is missing
+  [1]
+
+  $ cat >dune <<'EOF'
+  > (rule
+  >  (target bad-compound)
+  >  (job_slots
+  >   (deps (:cfg config-src))
+  >   (action (echo invalid)))
+  >  (action (with-stdout-to %{target} (echo ok))))
+  > EOF
+  $ dune build ./bad-compound
+  File "dune", line 5, characters 10-24:
+  5 |   (action (echo invalid)))
+                ^^^^^^^^^^^^^^
+  Error: The job_slots command must print a positive integer, but it printed
+  "invalid".
+  [1]
+
+Custom env_var dependencies invalidate the cached probe on rebuilds, while
+universe forces the probe to re-run on every rebuild even when -j is unchanged:
+
+  $ echo v1 > rule-input
+  $ cat >dune <<'EOF'
+  > (rule
+  >  (target from-env)
+  >  (deps rule-input)
+  >  (job_slots
+  >   (deps (env_var MY_SLOTS))
+  >   (action (bash "echo 'env probe ran' >&2; echo $MY_SLOTS")))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > (rule
+  >  (target from-universe)
+  >  (deps rule-input)
+  >  (job_slots
+  >   (deps (universe))
+  >   (action (bash "echo 'universe probe ran' >&2; echo 2")))
+  >  (action (with-stdout-to %{target} (bash "echo $DUNE_JOB_SLOTS"))))
+  > EOF
+  $ MY_SLOTS=2 dune build -j 4 ./from-env
+  env probe ran
+  $ cat _build/default/from-env
+  2
+  $ dune build -j 4 ./from-universe
+  universe probe ran
+  $ cat _build/default/from-universe
+  2
+
+  $ echo v2 > rule-input
+  $ MY_SLOTS=2 dune build -j 4 ./from-env
+  $ cat _build/default/from-env
+  2
+  $ dune build -j 4 ./from-universe
+  universe probe ran
+  $ cat _build/default/from-universe
+  2
+
+  $ echo v3 > rule-input
+  $ MY_SLOTS=3 dune build -j 4 ./from-env
+  env probe ran
+  $ cat _build/default/from-env
+  3
