@@ -29,10 +29,13 @@ groups are searched.
   >  (lock_dir (repositories mock)))
   > EOF
 
-The group of "foo" is not locked yet. Its binaries cannot be searched:
+The group of "foo" is not locked yet, so its binaries cannot be searched. The
+hint says how to lock the group:
 
   $ dune exec foo
   Error: Program 'foo' not found!
+  Hint: Tool group "foo" declares "foo" but is not locked. Run 'dune tools lock
+  foo'
   [1]
 
 Once locked, the tool is built and run:
@@ -59,6 +62,8 @@ points at locking the group:
 
   $ dune exec bar
   Error: Program 'bar' not found!
+  Hint: Tool group "bar" declares "bar" but is not locked. Run 'dune tools lock
+  bar'
   [1]
 
 An executable of the project wins over the tool:

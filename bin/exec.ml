@@ -169,6 +169,29 @@ let tool_group_binary_path sctx ~prog =
       ]
 ;;
 
+let unlocked_tool_group_hints sctx ~prog =
+  let open Memo.O in
+  let ctx = Super_context.context sctx |> Context.name in
+  let+ unlocked =
+    Dune_rules.Lock_dir.tool_groups_of_context ctx
+    >>| List.filter ~f:(fun group -> not (Dune_rules.Lock_dir.tool_group_locked group))
+  in
+  match
+    List.find unlocked ~f:(fun (group : Workspace.Tool_group.t) ->
+      List.exists group.tools ~f:(fun (_, (dep : Dune_lang.Package_dependency.t)) ->
+        String.equal (Package.Name.to_string dep.name) prog))
+  with
+  | Some group ->
+    let name = Workspace.Tool_group.name group in
+    [ Pp.textf
+        "Tool group %S declares %S but is not locked. Run 'dune tools lock %s'"
+        name
+        prog
+        name
+    ]
+  | None -> []
+;;
+
 let dir_of_context common sctx =
   let context = Dune_rules.Super_context.context sctx in
   Path.Build.relative (Context.build_dir context) (Common.prefix_target common "")
@@ -196,7 +219,11 @@ let get_path common sctx ~prog =
         | None ->
           (match resolved with
            | Ok p -> Memo.return p
-           | Error (_ : Action.Prog.Not_found.t) -> not_found_with_suggestions ~dir ~prog)))
+           | Error (_ : Action.Prog.Not_found.t) ->
+             unlocked_tool_group_hints sctx ~prog
+             >>= (function
+              | [] -> not_found_with_suggestions ~dir ~prog
+              | hints -> not_found ~hints ~prog))))
   | Relative_to_current_dir ->
     let path = Path.relative_to_source_in_build_or_external ~dir prog in
     Build_system.file_exists path
