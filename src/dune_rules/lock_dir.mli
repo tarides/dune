@@ -41,6 +41,21 @@ val tool_group_locked : Workspace.Tool_group.t -> bool
 (** The tool groups whose packages build in the given context. *)
 val tool_groups_of_context : Context_name.t -> Workspace.Tool_group.t list Memo.t
 
+(** User error if the lock dir at [path] was not solved for the dependencies
+    of [local_packages]. [with_] names what declares them and [relock] is the
+    command that solves again. *)
+val raise_if_out_of_sync
+  :  t
+  -> path:Path.t
+  -> local_packages:Dune_pkg.Local_package.t Dune_pkg.Package_name.Map.t
+  -> with_:string
+  -> relock:string
+  -> unit
+
+(** The package a tool group is solved as. It depends on the group's tools and
+    is never written to the lock dir. *)
+val local_package_of_tool_group : Workspace.Tool_group.t -> Dune_pkg.Local_package.t
+
 (** Loads a tool group's lock dir for the given context. User error if the
     group is not locked. *)
 val of_tool_group : Context_name.t -> Workspace.Tool_group.t -> t Memo.t

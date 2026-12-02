@@ -13,34 +13,6 @@ let find_group (workspace : Workspace.t) name =
       ~hints:[ Pp.text "Add a (tool_group ...) stanza to dune-workspace." ]
 ;;
 
-let local_package_of_group (tool_group : Workspace.Tool_group.t) =
-  let name =
-    Package_name.of_string (Workspace.Tool_group.name tool_group ^ "_tool_group")
-  in
-  let version = Dune_pkg.Lock_dir.Pkg_info.default_version in
-  (* Version of the root*)
-  let dependencies =
-    Dune_pkg.Dependency_formula.of_dependencies (List.map ~f:snd tool_group.tools)
-  in
-  (* No way to specify them in the stanza yet *)
-  let conflicts = [] in
-  let conflict_class = [] in
-  let depopts = [] in
-  let pins = Package_name.Map.empty in
-  let loc = tool_group.loc in
-  let command_source = Dune_pkg.Local_package.Opam_file { build = []; install = [] } in
-  { Dune_pkg.Local_package.name
-  ; version
-  ; dependencies
-  ; conflicts
-  ; conflict_class
-  ; depopts
-  ; pins
-  ; loc
-  ; command_source
-  }
-;;
-
 (* Helper for a package group that reused shared pkg from its parent context *)
 let local_package_of_shared_pkg ~platform (pkg : Dune_pkg.Lock_dir.Pkg.t) =
   let dependencies =
@@ -95,7 +67,7 @@ let lock name ~portable_lock_dir =
        let lock_dir_path =
          Path.external_ (Dune_rules.Lock_dir.tool_external_lock_dir group)
        in
-       let root = local_package_of_group group in
+       let root = Dune_rules.Lock_dir.local_package_of_tool_group group in
        match group.lock_dir with
        | Inherit { context = _, ctx; shared_packages } ->
          let* parent = Dune_rules.Lock_dir.get_exn ctx

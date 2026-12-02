@@ -211,6 +211,50 @@ let tool_groups_of_context ctx =
       false)
 ;;
 
+let raise_if_out_of_sync (lock_dir : t) ~path ~local_packages ~with_ ~relock =
+  match
+    Package_universe.up_to_date
+      local_packages
+      ~dependency_hash:(Option.map ~f:snd lock_dir.dependency_hash)
+  with
+  | `Valid -> ()
+  | `Invalid ->
+    let source_path = Dune_pkg.Lock_dir.in_source_tree path in
+    let loc_path = Path.source source_path in
+    let loc = Loc.in_file (Path.relative loc_path "lock.dune") in
+    User_error.raise
+      ~loc
+      ~hints:[ Pp.textf "run %s" relock ]
+      [ Pp.textf "The lock dir is not sync with %s" with_ ]
+;;
+
+let local_package_of_tool_group (tool_group : Workspace.Tool_group.t) =
+  let name =
+    Package_name.of_string (Workspace.Tool_group.name tool_group ^ "_tool_group")
+  in
+  let version = Pkg_info.default_version in
+  let dependencies =
+    Dependency_formula.of_dependencies (List.map ~f:snd tool_group.tools)
+  in
+  (* No way to specify them in the stanza yet *)
+  let conflicts = [] in
+  let conflict_class = [] in
+  let depopts = [] in
+  let pins = Package_name.Map.empty in
+  let loc = tool_group.loc in
+  let command_source = Local_package.Opam_file { build = []; install = [] } in
+  { Local_package.name
+  ; version
+  ; dependencies
+  ; conflicts
+  ; conflict_class
+  ; depopts
+  ; pins
+  ; loc
+  ; command_source
+  }
+;;
+
 (* Get the tool group's lock dir *)
 let of_tool_group ctx group =
   match tool_group_locked group with
@@ -222,7 +266,17 @@ let of_tool_group ctx group =
       ~hints:[ Pp.textf "Run 'dune tools lock %s'" name ]
   | true ->
     let* () = Build_system.build_dir (tool_group_lock_dir ctx group) in
-    Load.load_exn (tool_external_lock_dir group |> Path.external_)
+    let path = tool_external_lock_dir group |> Path.external_ in
+    let+ lock_dir = Load.load_exn path in
+    let root = local_package_of_tool_group group in
+    let name = Workspace.Tool_group.name group in
+    raise_if_out_of_sync
+      lock_dir
+      ~path
+      ~local_packages:(Package_name.Map.singleton root.name root)
+      ~with_:(sprintf "tool group %S" name)
+      ~relock:(sprintf "dune tools lock %s" name);
+    lock_dir
 ;;
 
 let lock_dir_of_source p =
