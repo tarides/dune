@@ -158,3 +158,47 @@ The lock.dune of the group's lock directory is corrupted:
       ^^^^^^^
   Error: Invalid first line, expected: (lang <lang> <version>)
   [1]
+  $ rm -rf _build/.tools.locks/corrupt
+
+Known issue: a group that fails to build breaks the tools of every other
+group. Which binaries a tool installs is only known once it is built, so
+"dune exec" builds all the locked groups before it can tell which one provides
+the program. Here "good" builds fine, but it cannot be run while "buildfail"
+is locked:
+
+  $ mkpkg good 1.0.0 <<EOF
+  > install: [
+  >   [ "mkdir" "-p" "%{bin}%" ]
+  >   [ "sh" "-c" "printf '#!/bin/sh\necho good\n' > %{bin}%/good" ]
+  >   [ "chmod" "+x" "%{bin}%/good" ]
+  > ]
+  > EOF
+  $ cat >> dune-workspace <<EOF
+  > (tool_group (tools good) (lock_dir (repositories mock)))
+  > EOF
+  $ dune tools lock good
+  Solution for _build/.tools.locks/good
+  
+  Dependencies common to all supported platforms:
+  - good.1.0.0
+
+
+  $ dune exec good
+  good
+
+  $ dune tools lock buildfail
+  Solution for _build/.tools.locks/buildfail
+  
+  Dependencies common to all supported platforms:
+  - buildfail.1.0.0
+
+
+  $ dune exec good
+  something went wrong
+  File "_build/.tools.locks/buildfail/buildfail.1.0.0.pkg", line 4, characters 30-32:
+  4 |  (all_platforms ((action (run sh -c "echo something went wrong; exit 1")))))
+                                    ^^
+  Error: Logs for package buildfail
+  
+  [1]
+
