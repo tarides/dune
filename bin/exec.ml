@@ -218,7 +218,13 @@ let get_path common sctx ~prog =
         | Some p -> Memo.return p
         | None ->
           (match resolved with
-           | Ok p -> Memo.return p
+           | Ok p ->
+             let ctx = Super_context.context sctx |> Context.name in
+             let* enabled = Dune_rules.Lock_dir.lock_dir_active ctx
+             and* hints = unlocked_tool_group_hints sctx ~prog in
+             (match enabled, hints with
+              | true, _ :: _ -> not_found ~hints ~prog
+              | _ -> Memo.return p)
            | Error (_ : Action.Prog.Not_found.t) ->
              unlocked_tool_group_hints sctx ~prog
              >>= (function

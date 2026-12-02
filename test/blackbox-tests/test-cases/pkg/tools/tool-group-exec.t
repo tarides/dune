@@ -78,3 +78,21 @@ An executable of the project wins over the tool:
   > EOF
   $ dune exec foo
   project foo
+
+A program on PATH with the name of a tool whose group is not locked. Package
+management is not enabled in this workspace, so the PATH program runs:
+
+  $ printf '#!/bin/sh\necho bar from PATH\n' > path-bin/bar
+  $ chmod +x path-bin/bar
+  $ PATH="$PWD/path-bin:$PATH" dune exec bar
+  bar from PATH
+
+A project lock directory enables package management. The PATH program is no
+longer used, because "bar" is a declared tool and its group is not locked:
+
+  $ make_lockdir
+  $ PATH="$PWD/path-bin:$PATH" dune exec bar
+  Error: Program 'bar' not found!
+  Hint: Tool group "bar" declares "bar" but is not locked. Run 'dune tools lock
+  bar'
+  [1]
