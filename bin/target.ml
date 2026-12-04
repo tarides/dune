@@ -55,17 +55,15 @@ let all_direct_targets dir =
       ~traverse:Source_dir_status.Set.all
       ~trace_event_name:"All direct targets"
       ~f:(fun dir ->
-        Dune_engine.Load_rules.load_dir
-          ~dir:
-            (Path.build (Path.Build.append_source build_dir (Source_tree.Dir.path dir)))
+        Dune_engine.Load_rules.load_build_dir
+          ~dir:(Path.Build.append_source build_dir (Source_tree.Dir.path dir))
         >>| function
-        | External _ | Source _ -> All_targets.empty
         | Build { rules_here; _ } ->
           All_targets.combine
             (Path.Build.Map.map rules_here.by_file_targets ~f:(fun _ -> Target_type.File))
             (Path.Build.Map.map rules_here.by_directory_targets ~f:(fun _ ->
                Target_type.Directory))
-        | Build_under_directory_target _ -> All_targets.empty))
+        | Under_directory_target _ -> All_targets.empty))
   >>| All_targets.reduce
 ;;
 
@@ -142,15 +140,16 @@ let resolve_path path ~(setup : Dune_rules.Main.build_system)
   in
   let matching_targets src =
     Memo.parallel_map setup.contexts ~f:(fun ctx ->
-      let path = Path.append_source (Path.build (Context.build_dir ctx)) src in
+      let path = Path.Build.append_source (Context.build_dir ctx) src in
       Load_rules.is_target path
       >>| function
-      | Yes _ | Under_directory_target_so_cannot_say -> Some (Request.File path)
+      | Yes _ | Under_directory_target_so_cannot_say ->
+        Some (Request.File (Path.build path))
       | No -> None)
     >>| List.filter_opt
   in
   let matching_target () =
-    Load_rules.is_target path
+    Load_rules.is_target (Path.as_in_build_dir_exn path)
     >>| function
     | Yes _ | Under_directory_target_so_cannot_say -> Some [ Request.File path ]
     | No -> None

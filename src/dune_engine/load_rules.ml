@@ -5,9 +5,9 @@ module Context_type = Build_config.Context_type
 module Build_only_sub_dirs = Gen_rules.Build_only_sub_dirs
 
 module Current_rule_loc = struct
-  let t = ref (fun () -> Memo.return None)
-  let set f = t := f
-  let get () = !t ()
+  let t = Fdecl.create Dyn.opaque
+  let set f = Fdecl.set t f
+  let get () = Fdecl.get t ()
 end
 
 let set_current_rule_loc = Current_rule_loc.set
@@ -34,100 +34,51 @@ module Loaded = struct
     }
 
   type t =
-    | Source of { filenames : Filename.Array.Set.t }
-    | External of { filenames : Filename.Array.Set.t }
     | Build of build
-    | Build_under_directory_target of { directory_target_ancestor : Path.Build.t }
+    | Under_directory_target of { directory_target_ancestor : Path.Build.t }
 
   let no_rules ~allowed_subdirs =
     Build { allowed_subdirs; rules_here = no_rules_here; aliases = Alias.Name.Map.empty }
   ;;
+
+  let empty = no_rules ~allowed_subdirs:Dir_set.empty
 end
 
-module Dir_triage = struct
-  module Build_directory = struct
-    (* invariant: [dir = context_name / sub_dir] *)
-    type t =
-      { dir : Path.Build.t
-      ; context_name : Context_name.t
-      ; context_type : Context_type.t
-      ; sub_dir : Path.Source.t
-      }
-
-    (* It's ok to only compare and hash the [dir] field because of the
-       invariant. *)
-    let equal a b = Path.Build.equal a.dir b.dir
-    let hash t = Path.Build.hash t.dir
-    let to_dyn t = Path.Build.to_dyn t.dir
-
-    let parent t =
-      Option.map (Path.Source.parent t.sub_dir) ~f:(fun sub_dir ->
-        { t with dir = Path.Build.parent_exn t.dir; sub_dir })
-    ;;
-  end
-
+module Build_directory = struct
+  (* invariant: [dir = context_name / sub_dir] *)
   type t =
-    | Known of Loaded.t
-    | Build_directory of Build_directory.t
+    { dir : Path.Build.t
+    ; context_name : Context_name.t
+    ; context_type : Context_type.t
+    ; sub_dir : Path.Source.t
+    }
 
-  let empty_source = Known (Source { filenames = Filename.Array.Set.empty })
-  let no_rules = Known (Loaded.no_rules ~allowed_subdirs:Dir_set.empty)
+  (* It's ok to only compare and hash the [dir] field because of the
+     invariant. *)
+  let equal a b = Path.Build.equal a.dir b.dir
+  let hash t = Path.Build.hash t.dir
+  let to_dyn t = Path.Build.to_dyn t.dir
+
+  let parent t =
+    Option.map (Path.Source.parent t.sub_dir) ~f:(fun sub_dir ->
+      { t with dir = Path.Build.parent_exn t.dir; sub_dir })
+  ;;
+
+  let find dir =
+    match Dpath.Target_dir.of_target dir with
+    | Regular Root | Invalid _ -> Memo.return None
+    | Anonymous_action _ ->
+      User_error.raise
+        [ Pp.textf
+            "%s is an internal directory reserved by Dune."
+            (Path.Build.to_string_maybe_quoted dir)
+        ]
+    | Regular (With_context (context_name, sub_dir)) ->
+      let+ contexts = Memo.Lazy.force (Build_config.get ()).contexts in
+      Option.map (Context_name.Map.find contexts context_name) ~f:(fun context_type ->
+        { dir; context_name; context_type; sub_dir })
+  ;;
 end
-
-let get_dir_triage ~dir =
-  match (dir : Path.t) with
-  | In_source_tree dir ->
-    let module Source_tree = (val (Build_config.get ()).source_tree) in
-    Source_tree.find_dir dir
-    >>| (function
-     | None -> Dir_triage.empty_source
-     | Some dir -> Dir_triage.Known (Source { filenames = Source_tree.Dir.filenames dir }))
-  | External dir_ext ->
-    let+ filenames =
-      Fs_memo.dir_contents (External dir_ext)
-      >>| function
-      | Error (Unix.ENOENT, _, _) -> Filename.Array.Set.empty
-      | Error unix_error ->
-        User_warning.emit
-          [ Pp.textf "Unable to read %s" (Path.to_string_maybe_quoted dir)
-          ; Unix_error.Detailed.pp_reason unix_error
-          ];
-        Filename.Array.Set.empty
-      | Ok filenames ->
-        Fs_memo.Dir_contents.to_list filenames
-        |> List.filter_map ~f:(fun (filename, kind) ->
-          match kind with
-          | Unix.S_DIR -> None
-          | _ -> Some filename)
-        |> Filename.Array.Set.of_list
-    in
-    Dir_triage.Known (External { filenames })
-  | In_build_dir dir ->
-    (match Dpath.Target_dir.of_target dir with
-     | Regular Root ->
-       let+ contexts = Memo.Lazy.force (Build_config.get ()).contexts in
-       let allowed_subdirs =
-         Dpath.Build.anonymous_actions_dir_basename
-         :: Context_name.Map.to_list_map contexts ~f:(fun name _ ->
-           Context_name.to_filename name)
-         |> Subdir_set.of_list
-         |> Subdir_set.to_dir_set
-       in
-       Dir_triage.Known (Loaded.no_rules ~allowed_subdirs)
-     | Anonymous_action p ->
-       let build_dir = Dpath.Target_dir.build_dir p in
-       Code_error.raise
-         "Called get_dir_triage on an anonymous action directory"
-         [ "dir", Path.Build.to_dyn build_dir ]
-     | Invalid _ ->
-       Memo.return @@ Dir_triage.Known (Loaded.no_rules ~allowed_subdirs:Dir_set.empty)
-     | Regular (With_context (context_name, sub_dir)) ->
-       let+ contexts = Memo.Lazy.force (Build_config.get ()).contexts in
-       (match Context_name.Map.find contexts context_name with
-        | None -> Dir_triage.no_rules
-        | Some context_type ->
-          Dir_triage.Build_directory { dir; context_name; context_type; sub_dir }))
-;;
 
 let describe_rule (rule : Rule.t) =
   Pp.text
@@ -221,22 +172,20 @@ let remove_old_sub_dirs_in_anonymous_actions_dir ~dir ~(subdirs_to_keep : Subdir
 ;;
 
 let no_rule_found ~loc fn =
-  let+ contexts = Memo.Lazy.force (Build_config.get ()).contexts in
-  let fail fn ~loc =
+  let fail () =
     User_error.raise ?loc [ Pp.textf "No rule found for %s" (Dpath.describe_target fn) ]
   in
-  let hints ctx =
-    let candidates =
-      Context_name.Map.to_list_map contexts ~f:(fun name _ -> Context_name.to_string name)
-    in
-    User_message.did_you_mean (Context_name.to_string ctx) ~candidates
-  in
   match Dpath.analyse_target fn with
-  | Other _ -> fail fn ~loc
+  | Other _ -> fail ()
   | Regular (ctx, _) ->
+    let+ contexts = Memo.Lazy.force (Build_config.get ()).contexts in
     if Context_name.Map.mem contexts ctx
-    then fail fn ~loc
-    else
+    then fail ()
+    else (
+      let candidates =
+        Context_name.Map.to_list_map contexts ~f:(fun name _ ->
+          Context_name.to_string name)
+      in
       User_error.raise
         ?loc
         [ Pp.textf
@@ -244,23 +193,10 @@ let no_rule_found ~loc fn =
             (Path.Build.to_string_maybe_quoted fn)
             (Context_name.to_string ctx)
         ]
-        ~hints:(hints ctx)
-  | Alias (ctx, fn') ->
-    if Context_name.Map.mem contexts ctx
-    then fail fn ~loc
-    else (
-      let fn = Path.append_source (Path.build (Context_name.build_dir ctx)) fn' in
-      User_error.raise
-        ?loc
-        [ Pp.textf
-            "Trying to build alias %s but build context %s doesn't exist."
-            (Path.to_string_maybe_quoted fn)
-            (Context_name.to_string ctx)
-        ]
-        ~hints:(hints ctx))
-  | Anonymous_action _ ->
-    (* We never lookup such actions by target name, so this should be
-       unreachable *)
+        ~hints:(User_message.did_you_mean (Context_name.to_string ctx) ~candidates))
+  | Alias _ | Anonymous_action _ ->
+    (* We never lookup such actions by target name, and their parent is under
+       _build/.actions which load_dir rejects before no_rule_found is reached. *)
     Code_error.raise
       ?loc
       "Build_system.no_rule_found got anonymous action path"
@@ -413,7 +349,6 @@ module Normal = struct
     ; directory_targets = Path.Build.Map.union_exn r.directory_targets directory_targets
     ; rules =
         Memo.lazy_ ~name:"union-rules" (fun () ->
-          let open Memo.O in
           let+ r = Memo.Lazy.force r.rules
           and+ r' = Memo.Lazy.force rules in
           Rules.union r r')
@@ -484,41 +419,32 @@ type gen_rules_result =
   | Under_directory_target of { directory_target_ancestor : Path.Build.t }
   | Normal of Normal.t
 
-let combine_gen_rules_result ~parent ~child =
-  match parent with
-  | Under_directory_target { directory_target_ancestor } ->
-    Code_error.raise
-      "rules under a directory target aren't allowed"
-      [ "directory_target_ancestor", Path.Build.to_dyn directory_target_ancestor ]
-  | Normal r -> Normal (Normal.combine_exn r child)
-;;
-
-let rec call_rules_generator
-          ({ Dir_triage.Build_directory.dir; context_name; context_type = _; sub_dir } as
-           d)
+let call_rules_generator
+      ~parent_rules
+      { Build_directory.dir; context_name; context_type = _; sub_dir }
   =
   let sub_dir_components = Path.Source.explode sub_dir |> Filename.L.to_string in
   (Build_config.get ()).rule_generator context_name ~dir sub_dir_components
-  >>= function
-  | Rules rules -> Memo.return @@ Normal (Normal.make_rules_gen_result ~of_:dir rules)
+  >>| function
+  | Rules rules -> Normal (Normal.make_rules_gen_result ~of_:dir rules)
   | Unknown_context ->
     Code_error.raise
       "[gen_rules] did not specify rules for the context"
       [ "context_name", Context_name.to_dyn context_name ]
   | Redirect_to_parent child ->
-    (match Dir_triage.Build_directory.parent d with
+    (match parent_rules with
      | None ->
        Code_error.raise
          "[gen_rules] returned Redirect_to_parent on a root directory"
          [ "context_name", Context_name.to_dyn context_name ]
      | Some parent ->
        let child = Normal.make_rules_gen_result ~of_:dir child in
-       let+ parent = gen_rules parent in
-       combine_gen_rules_result ~parent ~child)
+       Normal (Normal.combine_exn parent child))
+;;
 
-and gen_rules_impl d =
-  match Dir_triage.Build_directory.parent d with
-  | None -> call_rules_generator d
+let rec gen_rules_impl d =
+  match Build_directory.parent d with
+  | None -> call_rules_generator ~parent_rules:None d
   | Some d' ->
     gen_rules d'
     >>= (function
@@ -526,12 +452,12 @@ and gen_rules_impl d =
      | Normal rules ->
        if Path.Build.Map.mem rules.directory_targets d.dir
        then Memo.return (Under_directory_target { directory_target_ancestor = d.dir })
-       else call_rules_generator d)
+       else call_rules_generator ~parent_rules:(Some rules) d)
 
 and gen_rules x = Memo.exec (Lazy.force gen_rules_memo) x
 
 and gen_rules_memo =
-  lazy (Memo.create ~input:(module Dir_triage.Build_directory) "gen-rules" gen_rules_impl)
+  lazy (Memo.create ~input:(module Build_directory) "gen-rules" gen_rules_impl)
 ;;
 
 let report_rule_internal_dir_conflict target_name loc =
@@ -550,25 +476,16 @@ type source_paths_to_ignore =
   }
 
 (* Compute source paths ignored by specific rules *)
-let source_paths_to_ignore ~dir build_dir_only_sub_dirs rules : source_paths_to_ignore =
+let source_paths_to_ignore ~dir rules : source_paths_to_ignore =
   let of_filename_set set =
     Filename.Set.to_list set |> Filename.Array.Set.of_sorted_list
   in
   let rec iter ~filenames ~dirnames rules =
     match rules with
     | [] -> { filenames = of_filename_set filenames; dirnames = of_filename_set dirnames }
-    | ({ Rule.targets; mode; _ } as rule) :: rules when Path.Build.equal dir targets.root
-      ->
+    | { Rule.targets; mode; _ } :: rules when Path.Build.equal dir targets.root ->
       let target_filenames = targets.files in
       let target_dirnames = targets.dirs in
-      (* Check if this rule defines any file targets that conflict with internal Dune
-           directories listed in [build_dir_only_sub_dirs]. We don't check directory
-           targets as these are already checked earlier. *)
-      (match
-         Filename.Set.find target_filenames ~f:(Subdir_set.mem build_dir_only_sub_dirs)
-       with
-       | None -> ()
-       | Some target_name -> report_rule_internal_dir_conflict target_name (Rule.loc rule));
       (match mode with
        | Standard | Fallback -> iter ~filenames ~dirnames rules
        | Ignore_source_files ->
@@ -675,25 +592,31 @@ let source_subdirs_of_build_dir ~dir =
   | Some dir -> Source_tree.Dir.sub_dir_names dir
 ;;
 
-let rec load_dir ~dir : Loaded.t Memo.t = Memo.exec (Lazy.force load_dir_memo) dir
+let rec load_build_dir ~dir : Loaded.t Memo.t =
+  Memo.exec (Lazy.force load_build_dir_memo) dir
 
 and allowed_dirs ~dir ~subdir : restriction Memo.t =
   let* subdirs = source_subdirs_of_build_dir ~dir in
   if Filename.Array.Set.mem subdirs subdir
   then Memo.return Unrestricted
   else
-    let+ dir = load_dir ~dir:(Path.build dir) in
+    let+ loaded = load_build_dir ~dir in
     Restricted
-      (match dir with
-       | External _ | Source _ -> Dir_set.just_the_root
+      (match loaded with
        | Build { allowed_subdirs; _ } -> Dir_set.descend allowed_subdirs subdir
-       | Build_under_directory_target _ -> Dir_set.empty)
+       | Under_directory_target { directory_target_ancestor } ->
+         Code_error.raise
+           "Load_rules.allowed_dirs: parent is under a directory target"
+           [ "dir", Path.Build.to_dyn dir
+           ; "subdir", Filename.to_dyn subdir
+           ; "directory_target_ancestor", Path.Build.to_dyn directory_target_ancestor
+           ])
 
 and allowed_by_parent ~dir =
   allowed_dirs ~dir:(Path.Build.parent_exn dir) ~subdir:(Path.Build.basename dir)
 
 and descendants_to_keep
-      { Dir_triage.Build_directory.dir; context_name = _; context_type; sub_dir }
+      { Build_directory.dir; context_name = _; context_type; sub_dir }
       (build_dir_only_sub_dirs : Subdir_set.t)
       ~source_dirs
       rules_produced
@@ -734,36 +657,44 @@ and descendants_to_keep
       | Some p -> Dir_set.union acc (Dir_set.singleton p))
   in
   let subdirs_to_keep =
-    let source_dirs_to_keep =
-      Filename.Array.Set.fold source_dirs ~init:Dir_set.empty ~f:(fun path acc ->
-        let path = Path.Local.relative_fname Path.Local.root path in
-        Dir_set.union acc (Dir_set.singleton path))
-    in
-    Dir_set.union (Subdir_set.to_dir_set build_dir_only_sub_dirs) source_dirs_to_keep
+    if Filename.Array.Set.is_empty source_dirs
+    then Subdir_set.to_dir_set build_dir_only_sub_dirs
+    else (
+      let source_dirs =
+        Filename.Array.Set.fold source_dirs ~init:Filename.Set.empty ~f:(fun fn acc ->
+          Filename.Set.add acc fn)
+        |> Subdir_set.of_set
+      in
+      Subdir_set.union build_dir_only_sub_dirs source_dirs |> Subdir_set.to_dir_set)
   in
   Dir_set.union_all
     [ rules_generated_in; subdirs_to_keep; allowed_grand_descendants_of_parent ]
 
 and load_build_directory_exn
-      ({ Dir_triage.Build_directory.dir; context_name; context_type; sub_dir } as
-       build_dir)
+      ({ Build_directory.dir; context_name; context_type; sub_dir } as build_dir)
+  : Loaded.t Memo.t
   =
   (* Load all the rules *)
   gen_rules build_dir
   >>= function
   | Under_directory_target { directory_target_ancestor } ->
-    Memo.return (Loaded.Build_under_directory_target { directory_target_ancestor })
+    Memo.return (Loaded.Under_directory_target { directory_target_ancestor })
   | Normal { rules; build_dir_only_sub_dirs; directory_targets } ->
     let build_dir_only_sub_dirs =
       Path.Build.Map.find build_dir_only_sub_dirs dir
       |> Option.value ~default:Subdir_set.empty
     in
-    Path.Build.Map.iteri directory_targets ~f:(fun dir_target loc ->
-      let name = Path.Build.basename dir_target in
-      if
-        Path.Build.equal (Path.Build.parent_exn dir_target) dir
-        && Subdir_set.mem build_dir_only_sub_dirs name
-      then report_rule_internal_dir_conflict name loc);
+    if
+      not
+        (Subdir_set.is_empty build_dir_only_sub_dirs
+         || Path.Build.Map.is_empty directory_targets)
+    then
+      Path.Build.Map.iteri directory_targets ~f:(fun dir_target loc ->
+        let name = Path.Build.basename dir_target in
+        if
+          Path.Build.equal (Path.Build.parent_exn dir_target) dir
+          && Subdir_set.mem build_dir_only_sub_dirs name
+        then report_rule_internal_dir_conflict name loc);
     let* rules_produced = Memo.Lazy.force rules in
     let rules =
       let dir = Path.build dir in
@@ -778,9 +709,21 @@ and load_build_directory_exn
       match context_type with
       | Empty -> Memo.return Source_files_and_dirs.empty
       | With_sources ->
-        let source_paths_to_ignore =
-          source_paths_to_ignore ~dir build_dir_only_sub_dirs rules
-        in
+        (* Directory targets are already checked above. *)
+        if not (Subdir_set.is_empty build_dir_only_sub_dirs)
+        then
+          List.iter rules ~f:(fun ({ Rule.targets; _ } as rule) ->
+            if Path.Build.equal dir targets.root
+            then (
+              match
+                Filename.Set.find
+                  targets.files
+                  ~f:(Subdir_set.mem build_dir_only_sub_dirs)
+              with
+              | None -> ()
+              | Some target_name ->
+                report_rule_internal_dir_conflict target_name (Rule.loc rule)));
+        let source_paths_to_ignore = source_paths_to_ignore ~dir rules in
         source_files_and_dirs source_paths_to_ignore sub_dir
     in
     let copy_rules =
@@ -820,78 +763,92 @@ and load_build_directory_exn
       match context_type with
       | With_sources -> compute_alias_expansions ~collected ~dir
       | Empty ->
-        (* There are no aliases in contexts without sources *)
+        if not (Alias.Name.Map.is_empty collected.aliases)
+        then
+          Code_error.raise
+            "Unexpected aliases in context without sources"
+            [ "dir", Path.Build.to_dyn dir
+            ; ( "aliases"
+              , Dyn.list Alias.Name.to_dyn (Alias.Name.Map.keys collected.aliases) )
+            ];
         Memo.return Alias.Name.Map.empty
     in
     Loaded.Build { Loaded.allowed_subdirs = descendants_to_keep; rules_here; aliases }
 
-and load_dir_impl ~dir : Loaded.t Memo.t =
-  Dune_trace.emit Debug (fun () -> Dune_trace.Event.load_dir dir);
-  get_dir_triage ~dir
-  >>= function
-  | Known l -> Memo.return l
-  | Build_directory x -> load_build_directory_exn x
+and load_build_dir_impl dir : Loaded.t Memo.t =
+  Dune_trace.emit Debug (fun () -> Dune_trace.Event.load_dir (Path.build dir));
+  if Path.Build.is_root dir
+  then
+    let+ contexts = Memo.Lazy.force (Build_config.get ()).contexts in
+    let allowed_subdirs =
+      Dpath.Build.anonymous_actions_dir_basename
+      :: Context_name.Map.to_list_map contexts ~f:(fun name _ ->
+        Context_name.to_filename name)
+      |> Subdir_set.of_list
+      |> Subdir_set.to_dir_set
+    in
+    Loaded.no_rules ~allowed_subdirs
+  else
+    Build_directory.find dir
+    >>= function
+    | None -> Memo.return Loaded.empty
+    | Some build_dir -> load_build_directory_exn build_dir
 
-and load_dir_memo =
-  lazy
-    (Memo.create_with_store
-       "load-dir"
-       ~store:(module Path.Table)
-       ~input:(module Path)
-       (fun dir -> load_dir_impl ~dir))
+and load_build_dir_memo =
+  lazy (Memo.create "load-dir" ~input:(module Path.Build) load_build_dir_impl)
 ;;
 
 let lookup_alias alias =
-  load_dir ~dir:(Path.build (Alias.dir alias))
+  load_build_dir ~dir:(Alias.dir alias)
   >>| function
-  | Source _ | External _ ->
-    Code_error.raise "Alias in a non-build dir" [ "alias", Alias.to_dyn alias ]
   | Build { aliases; _ } -> Alias.Name.Map.find aliases (Alias.name alias)
-  | Build_under_directory_target _ -> None
+  | Under_directory_target _ -> None
 ;;
 
 let is_under_directory_target p =
-  match Path.as_in_build_dir p with
+  match Path.Build.parent p with
   | None -> Memo.return false
-  | Some p ->
-    (match Path.Build.parent p with
+  | Some dir ->
+    Build_directory.find dir
+    >>= (function
      | None -> Memo.return false
-     | Some dir ->
-       get_dir_triage ~dir:(Path.build dir)
-       >>= (function
-        | Known _ -> Memo.return false
-        | Build_directory d ->
-          gen_rules d
-          >>| (function
-           | Under_directory_target _ -> true
-           | Normal { directory_targets; _ } -> Path.Build.Map.mem directory_targets p)))
+     | Some d ->
+       gen_rules d
+       >>| (function
+        | Under_directory_target _ -> true
+        | Normal { directory_targets; _ } -> Path.Build.Map.mem directory_targets p))
 ;;
 
 let get_rule_internal path =
   match Path.Build.parent path with
   | None -> Memo.return None
   | Some dir ->
-    load_dir ~dir:(Path.build dir)
+    load_build_dir ~dir
     >>= (function
-     | External _ | Source _ ->
-       Code_error.raise
-         "Load_rules.get_rule_internal: unexpected non-build dir"
-         [ "dir", Path.Build.to_dyn dir ]
      | Build { rules_here; _ } ->
        Memo.return
          (match Path.Build.Map.find rules_here.by_file_targets path with
           | Some _ as rule -> rule
           | None -> Path.Build.Map.find rules_here.by_directory_targets path)
-     | Build_under_directory_target { directory_target_ancestor } ->
-       load_dir ~dir:(Path.build (Path.Build.parent_exn directory_target_ancestor))
+     | Under_directory_target { directory_target_ancestor } ->
+       load_build_dir ~dir:(Path.Build.parent_exn directory_target_ancestor)
        >>| (function
-        | External _ | Source _ | Build_under_directory_target _ ->
+        | Under_directory_target _ ->
           Code_error.raise
             "Load_rules.get_rule_internal: unexpected loaded dir for directory target \
              ancestor"
             [ "directory_target_ancestor", Path.Build.to_dyn directory_target_ancestor ]
         | Build { rules_here; _ } ->
-          Path.Build.Map.find rules_here.by_directory_targets directory_target_ancestor))
+          (match
+             Path.Build.Map.find rules_here.by_directory_targets directory_target_ancestor
+           with
+           | Some _ as rule -> rule
+           | None ->
+             Code_error.raise
+               "Load_rules.get_rule_internal: missing rule for directory target ancestor"
+               [ "path", Path.Build.to_dyn path
+               ; "directory_target_ancestor", Path.Build.to_dyn directory_target_ancestor
+               ])))
 ;;
 
 let get_rule path =
@@ -938,23 +895,16 @@ type is_target =
   | Under_directory_target_so_cannot_say
 
 let is_target file =
-  match Path.as_in_build_dir file with
+  match Path.Build.parent file with
   | None -> Memo.return No
-  | Some file ->
-    (match Path.Build.parent file with
-     | None -> Memo.return No
-     | Some dir ->
-       load_dir ~dir:(Path.build dir)
-       >>| (function
-        | External _ | Source _ ->
-          Code_error.raise
-            "Load_rules.is_target: unexpected non-build dir"
-            [ "dir", Path.Build.to_dyn dir ]
-        | Build { rules_here; _ } ->
-          if Path.Build.Map.mem rules_here.by_file_targets file
-          then Yes File
-          else if Path.Build.Map.mem rules_here.by_directory_targets file
-          then Yes Directory
-          else No
-        | Build_under_directory_target _ -> Under_directory_target_so_cannot_say))
+  | Some dir ->
+    load_build_dir ~dir
+    >>| (function
+     | Build { rules_here; _ } ->
+       if Path.Build.Map.mem rules_here.by_file_targets file
+       then Yes File
+       else if Path.Build.Map.mem rules_here.by_directory_targets file
+       then Yes Directory
+       else No
+     | Under_directory_target _ -> Under_directory_target_so_cannot_say)
 ;;
