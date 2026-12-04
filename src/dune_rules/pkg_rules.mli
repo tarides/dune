@@ -66,6 +66,7 @@ module Tool_group_binary : sig
     ; tool : Package.Name.t
     ; name : Filename.t
     ; path : Path.t
+    ; env : Env.t
     }
 end
 

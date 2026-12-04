@@ -2749,6 +2749,7 @@ module Tool_group_binary = struct
     ; tool : Package.Name.t
     ; name : Filename.t
     ; path : Path.t
+    ; env : Env.t
     }
 end
 
@@ -2786,6 +2787,15 @@ let tool_group_binaries ctx =
   in
   Memo.List.concat_map groups ~f:(fun group ->
     let* pkgs = tool_group_pkgs ctx group in
+    let env =
+      let vars =
+        List.map pkgs ~f:snd
+        |> Pkg.top_closure
+        |> Pkg.build_env_of_deps
+        |> Env.Map.map ~f:Value_list_env.string_of_env_values
+      in
+      Env.extend Env.empty ~vars
+    in
     Memo.List.concat_map pkgs ~f:(fun (tool, (pkg : Pkg.t)) ->
       let cookie = (Pkg_installed.of_paths pkg.paths).cookie in
       let+ (cookie : Install_cookie.t), _ =
@@ -2797,5 +2807,5 @@ let tool_group_binaries ctx =
           Filename.of_string_exn
             (Bin.strip_exe (Path.basename path |> Filename.to_string))
         in
-        { Tool_group_binary.group; tool; name; path })))
+        { Tool_group_binary.group; tool; name; path; env })))
 ;;
