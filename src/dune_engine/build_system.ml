@@ -902,10 +902,12 @@ and execute_anonymous_action { Rule.Anonymous_action.action; dir; loc } ~capture
 (* A rule can have multiple targets but calls to [execute_rule] are memoized,
    so the rule will be executed only once. *)
 and build_file_impl path =
-  Load_rules.get_rule_or_source path
-  >>= function
-  | Source digest -> Memo.return (digest, File_target)
-  | Rule (path, rule) ->
+  match Path.destruct_build_dir path with
+  | `Outside path ->
+    let+ digest = Fs_memo.file_digest_exn ~loc:current_rule_loc path in
+    digest, File_target
+  | `Inside path ->
+    let* rule = Load_rules.get_rule_exn path in
     let* { facts = _; targets } =
       Memo.push_stack_frame
         (fun () -> execute_rule rule)
@@ -952,6 +954,22 @@ and build_file_impl path =
              target
          ])
 
+and current_rule_loc () =
+  Memo.get_call_stack ()
+  >>| List.find_map ~f:(fun frame ->
+    match
+      Memo.Stack_frame.as_instance_of
+        frame
+        ~of_:(Memo.Table.spec (Lazy.force execute_rule_memo))
+    with
+    | Some r -> Some (Rule.loc r)
+    | None ->
+      Memo.Stack_frame.as_instance_of
+        frame
+        ~of_:(Memo.Table.spec (Lazy.force execute_anonymous_action_memo))
+      |> Option.bind ~f:(fun (x : Anonymous_action.t) ->
+        Option.some_if (not @@ Loc.is_none x.loc) x.loc))
+
 and dep_on_anonymous_action anon =
   Action_builder.record_success
     (Memo.of_thunk (fun () ->
@@ -988,15 +1006,13 @@ and eval_pred_impl g =
        let only_generated_files = File_selector.only_generated_files g in
        (* We look only at [by_file_targets] because [File_selector] does not
           match directories. *)
-       Path.Build.Map.foldi
+       Filename.Map.foldi
          ~init:[]
          rules_here.by_file_targets
-         ~f:(fun path { Rule.info; _ } acc ->
+         ~f:(fun basename { Rule.info; _ } acc ->
            match info with
            | Rule.Info.Source_file_copy _ when only_generated_files -> acc
-           | _ ->
-             let basename = Path.Build.basename path in
-             if File_selector.test_basename g ~basename then basename :: acc else acc)
+           | _ -> if File_selector.test_basename g ~basename then basename :: acc else acc)
        |> List.rev
        |> Filename.Array.Set.of_sorted_list
        |> Filename_set.create ~dir
@@ -1076,26 +1092,7 @@ and execute_rule_memo =
 ;;
 
 let execute_action_stdout anon = execute_anonymous_action anon ~capture_stdout:true
-
-let () =
-  Load_rules.set_current_rule_loc (fun () ->
-    let+ stack = Memo.get_call_stack () in
-    List.find_map stack ~f:(fun frame ->
-      match
-        Memo.Stack_frame.as_instance_of
-          frame
-          ~of_:(Memo.Table.spec (Lazy.force execute_rule_memo))
-      with
-      | Some r -> Some (Rule.loc r)
-      | None ->
-        Option.bind
-          (Memo.Stack_frame.as_instance_of
-             frame
-             ~of_:(Memo.Table.spec (Lazy.force execute_anonymous_action_memo)))
-          ~f:(fun (x : Anonymous_action.t) ->
-            let loc = x.loc in
-            Option.some_if (not @@ Loc.is_none loc) loc)))
-;;
+let () = Load_rules.set_current_rule_loc current_rule_loc
 
 (* Here we are doing a O(log |S|) lookup in a set S of files in the build
    directory [dir]. We could memoize these lookups, but it doesn't seem to be
@@ -1114,8 +1111,7 @@ let file_exists fn =
     Load_rules.load_build_dir ~dir
     >>= (function
      | Build { rules_here; _ } ->
-       Memo.return
-         (Path.Build.Map.mem rules_here.by_file_targets (Path.as_in_build_dir_exn fn))
+       Memo.return (Filename.Map.mem rules_here.by_file_targets (Path.basename fn))
      | Under_directory_target { directory_target_ancestor } ->
        let+ path_map = build_directory_targets (Path.build directory_target_ancestor) in
        (* Note that in the case of directory targets, we also check if directories exist. *)
@@ -1131,8 +1127,7 @@ let files_of ~dir =
     Load_rules.load_build_dir ~dir:build_dir
     >>= (function
      | Build { rules_here; _ } ->
-       Path.Build.Map.keys rules_here.by_file_targets
-       |> List.map ~f:Path.Build.basename
+       Filename.Map.keys rules_here.by_file_targets
        |> Filename.Array.Set.of_sorted_list
        |> Filename_set.create ~dir
        |> Memo.return

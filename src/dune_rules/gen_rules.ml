@@ -583,26 +583,7 @@ let gen_rules_regular_directory (sctx : Super_context.t Memo.t) ~src_dir ~compon
               ~jsoo_enabled:Jsoo_rules.jsoo_enabled
               ~dir
           in
-          let allowed_subdirs =
-            let automatic = Automatic_subdir.subdirs components in
-            let toplevel =
-              match components with
-              | _ :: _ -> Filename.Set.empty
-              | [] ->
-                (* XXX sync this list with the pattern matches above. It's quite ugly
-                   we need this, we should rewrite this code to avoid this. *)
-                Filename.Set.of_list
-                  [ Filename.js_dir_basename
-                  ; Filename.doc_dir_basename
-                  ; Filename.doc_new_dir_basename
-                  ; Filename.ppx_dir_basename
-                  ; Filename.dune_dir_basename
-                  ; Filename.topmod_dir_basename
-                  ; Filename.of_string_exn Dune_lang.Oxcaml.parameterised_dir
-                  ]
-            in
-            Filename.Set.union automatic toplevel
-          in
+          let allowed_subdirs = Automatic_subdir.subdirs components in
           fun rules ->
             let rules =
               let+ automatic_subdir_rules =
@@ -650,6 +631,19 @@ let gen_rules_regular_directory (sctx : Super_context.t Memo.t) ~src_dir ~compon
       Gen_rules.combine opam_rules rules
     and+ melange_rules = Melange_rules.setup_emit_js_rules sctx ~dir in
     Gen_rules.combine melange_rules rules
+;;
+
+(* CR-someday rgrinberg: Move all of these directories into a private context *)
+let internal_dirs =
+  Filename.Set.of_list
+    [ Filename.js_dir_basename
+    ; Filename.doc_dir_basename
+    ; Filename.doc_new_dir_basename
+    ; Filename.ppx_dir_basename
+    ; Filename.dune_dir_basename
+    ; Filename.topmod_dir_basename
+    ; Filename.of_string_exn Dune_lang.Oxcaml.parameterised_dir
+    ]
 ;;
 
 (* Once [gen_rules] has decided what to do with the directory, it should end
@@ -710,13 +704,6 @@ let gen_rules ctx sctx ~dir components : Gen_rules.t Memo.t =
      | Jsoo_archive_rules.Rules rules -> Gen_rules.make (Memo.return rules) |> Memo.return)
 ;;
 
-let with_context ctx ~f =
-  Super_context.find ctx
-  >>= function
-  | None -> Memo.return Gen_rules.Unknown_context
-  | Some ctx -> f ctx
-;;
-
 let analyze_private_context_path components =
   match components with
   | [] -> Memo.return `Root
@@ -733,7 +720,7 @@ let analyze_private_context_path components =
 let private_context ~dir components _ctx =
   analyze_private_context_path components
   >>= function
-  | `Invalid_context -> Memo.return Gen_rules.Unknown_context
+  | `Invalid_context -> Memo.return Gen_rules.no_rules
   | `Valid (_, ".binaries" :: rest) -> Memo.return (Bin_layout.gen_rules ~dir rest)
   | `Valid (ctx, ".packages" :: rest) -> Install_layout.gen_rules ctx ~dir rest
   | `Valid (ctx, components) ->
@@ -807,14 +794,20 @@ let gen_rules ctx ~dir components =
       in
       Gen_rules.make ~build_dir_only_sub_dirs (Memo.return Rules.empty)
     | ctx :: _ ->
-      let ctx = Context_name.of_string ctx in
-      with_context ctx ~f:(fun sctx ->
-        let+ subdirs, rules = Install_rules.symlink_rules sctx ~dir in
-        let directory_targets = Rules.directory_targets rules in
-        Gen_rules.make
-          ~build_dir_only_sub_dirs:(Gen_rules.Build_only_sub_dirs.singleton ~dir subdirs)
-          ~directory_targets
-          (Memo.return rules)))
+      (match Context_name.of_string_opt ctx with
+       | None -> Memo.return Gen_rules.no_rules
+       | Some ctx ->
+         Super_context.find ctx
+         >>= (function
+          | None -> Memo.return Gen_rules.no_rules
+          | Some sctx ->
+            let+ subdirs, rules = Install_rules.symlink_rules sctx ~dir in
+            let directory_targets = Rules.directory_targets rules in
+            Gen_rules.make
+              ~build_dir_only_sub_dirs:
+                (Gen_rules.Build_only_sub_dirs.singleton ~dir subdirs)
+              ~directory_targets
+              (Memo.return rules))))
   else if Context_name.equal ctx Private_context.t.name
   then private_context ~dir components ctx
   else if Context_name.equal ctx Fetch_rules.context.name
