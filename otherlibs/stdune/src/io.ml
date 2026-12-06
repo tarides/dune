@@ -309,6 +309,87 @@ let write_fd (fd : Fd.t) content =
   res
 ;;
 
+module Atomic_tmpfile = struct
+  external has_o_tmpfile : unit -> bool = "stdune_has_o_tmpfile"
+  external open_tmpfile : string -> int -> Unix.file_descr = "stdune_open_tmpfile"
+  external link_fd : Unix.file_descr -> string -> unit = "stdune_link_fd"
+
+  let available = lazy (has_o_tmpfile () && Fpath.exists "/proc/self/fd")
+
+  let open_ ~perm ~dir =
+    if not (Lazy.force available)
+    then None
+    else (
+      match open_tmpfile dir (Permissions.Mode.to_int perm) with
+      | fd -> Some (Fd.unsafe_of_unix_file_descr fd)
+      | exception Unix.Unix_error ((EOPNOTSUPP | EISDIR | EINVAL), _, _) -> None)
+  ;;
+
+  let link_into_place fd ~dir ~dst =
+    let raw_fd = Fd.unsafe_to_unix_file_descr fd in
+    match link_fd raw_fd dst with
+    | () -> ()
+    | exception Unix.Unix_error (EEXIST, _, _) ->
+      let temp_path =
+        Temp.String_path.try_paths ~dir ~prefix:".#dune" ~suffix:"tmp" ~f:(fun path ->
+          match link_fd raw_fd path with
+          | () -> Ok path
+          | exception Unix.Unix_error (EEXIST, _, _) -> Error `Retry)
+      in
+      (match Fpath.rename_exn temp_path dst with
+       | () -> ()
+       | exception exn ->
+         Fpath.unlink_no_err temp_path;
+         Exn.reraise exn)
+  ;;
+end
+
+let with_named_atomic_temp_file ~perm ~dir path ~f =
+  let temp_path, fd =
+    Temp.String_path.temp_file_fd ~perm ~dir ~prefix:".#dune" ~suffix:"tmp" ()
+  in
+  match
+    let res = f fd in
+    Fpath.rename_exn temp_path path;
+    res
+  with
+  | res -> res
+  | exception exn ->
+    Fpath.unlink_no_err temp_path;
+    Exn.reraise exn
+;;
+
+let write_file_atomic ~perm ~path ~data =
+  let dir = Filename.dirname path in
+  match Atomic_tmpfile.open_ ~perm ~dir with
+  | Some fd ->
+    Exn.protectx fd ~finally:Fd.close ~f:(fun fd ->
+      Fs_io.write_fd (Fd.unsafe_to_unix_file_descr fd) data |> Result.ok_exn;
+      Atomic_tmpfile.link_into_place fd ~dir ~dst:path)
+  | None ->
+    with_named_atomic_temp_file ~perm ~dir path ~f:(fun fd ->
+      Exn.protectx fd ~finally:Fd.close ~f:(fun fd ->
+        Fs_io.write_fd (Fd.unsafe_to_unix_file_descr fd) data |> Result.ok_exn))
+;;
+
+let with_file_out_atomic ~binary ~perm path ~f =
+  let dir = Filename.dirname path in
+  match Atomic_tmpfile.open_ ~perm ~dir with
+  | Some fd ->
+    let oc = Fd.to_out_channel fd in
+    Stdlib.set_binary_mode_out oc binary;
+    Exn.protectx oc ~finally:close_out ~f:(fun oc ->
+      let res = f oc in
+      flush oc;
+      Atomic_tmpfile.link_into_place fd ~dir ~dst:path;
+      res)
+  | None ->
+    with_named_atomic_temp_file ~perm ~dir path ~f:(fun fd ->
+      let oc = Fd.to_out_channel fd in
+      Stdlib.set_binary_mode_out oc binary;
+      Exn.protectx oc ~finally:close_out ~f)
+;;
+
 module Make (Path : sig
     type t
 
@@ -334,8 +415,10 @@ struct
 
   let with_file_in ?binary fn ~f = Exn.protectx (open_in ?binary fn) ~finally:close_in ~f
 
-  let with_file_out ?binary ?perm p ~f =
-    Exn.protectx (open_out ?binary ?perm p) ~finally:close_out ~f
+  let with_file_out ?(binary = true) ?(perm = default_out_perm) ?(atomic = false) p ~f =
+    if atomic
+    then with_file_out_atomic ~binary ~perm (Path.to_string p) ~f
+    else Exn.protectx (open_out ~binary ~perm p) ~finally:close_out ~f
   ;;
 
   let with_lexbuf_from_file fn ~f =
@@ -382,19 +465,24 @@ struct
   let lines_of_file fn = with_file_in fn ~f:input_lines ~binary:false
   let zero_strings_of_file fn = with_file_in fn ~f:input_zero_separated ~binary:true
 
-  let write_file ?(binary = true) ?perm fn data =
+  let write_file ?(binary = true) ?perm ?(atomic = false) fn data =
     let start = Counter.Timer.start () in
     Counter.incr Metrics.File_write.count;
     Counter.add Metrics.File_write.bytes (String.length data);
     let res =
       try
+        let perm = Option.value ~default:default_out_perm perm in
         if binary
         then
-          Fs_io.write_file
-            ~perm:(Option.value ~default:default_out_perm perm |> Permissions.Mode.to_int)
-            ~data
-            ~path:(Path.to_string fn)
-        else Ok (with_file_out ~binary ?perm fn ~f:(fun oc -> output_string oc data))
+          if atomic
+          then Ok (write_file_atomic ~perm ~path:(Path.to_string fn) ~data)
+          else
+            Fs_io.write_file
+              ~perm:(Permissions.Mode.to_int perm)
+              ~data
+              ~path:(Path.to_string fn)
+        else
+          Ok (with_file_out ~binary ~perm ~atomic fn ~f:(fun oc -> output_string oc data))
       with
       | exn -> Error exn
     in
@@ -402,15 +490,15 @@ struct
     res
   ;;
 
-  let write_file_exn ?binary ?perm fn data =
-    write_file ?binary ?perm fn data |> Result.ok_exn
+  let write_file_exn ?binary ?perm ?atomic fn data =
+    write_file ?binary ?perm ?atomic fn data |> Result.ok_exn
   ;;
 
-  let write_lines ?binary ?perm fn lines =
+  let write_lines ?binary ?perm ?atomic fn lines =
     let start = Counter.Timer.start () in
     Counter.incr Metrics.File_write.count;
     let res =
-      with_file_out ?binary ?perm fn ~f:(fun oc ->
+      with_file_out ?binary ?perm ?atomic fn ~f:(fun oc ->
         List.iter
           ~f:(fun line ->
             Counter.add Metrics.File_write.bytes (String.length line + 1);
