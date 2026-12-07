@@ -2524,7 +2524,9 @@ let solve_lock_dir
                 pkgs_by_name
                 ~parent_packages
                 ~provided:provided_package_names
-                ~platforms_of:(fun name -> List.map (solver_envs_for_package name) ~f:fst)
+                ~platforms_of:(fun name ->
+                  List.map (solver_envs_for_package name) ~f:(fun (env, _) ->
+                    Solver_env.variables env))
           in
           (* Filter out packages in shared_names that are identical to the parent context's. Only relevant when inheriting context. *)
           let pkgs_by_name =

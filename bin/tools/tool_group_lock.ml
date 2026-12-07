@@ -81,10 +81,11 @@ let resolved_package_of_shared_pkg ~platform (pkg : Dune_pkg.Lock_dir.Pkg.t) =
 
 let lock name ~portable_lock_dir =
   let open Fiber.O in
-  let* workspace, local_packages, (request : Pkg.Lock.lock_dir_request) =
+  let* workspace, dune_version, local_packages, (request : Pkg.Lock.lock_dir_request) =
     Memo.run
       (let open Memo.O in
-       let* workspace = Workspace.workspace () in
+       let* workspace = Workspace.workspace ()
+       and* dune_version = Source_tree.root_dune_version () in
        let group = find_group workspace name in
        let path = Path.external_ (Dune_rules.Lock_dir.tool_external_lock_dir group) in
        let root = local_package_of_group group in
@@ -140,6 +141,7 @@ let lock name ~portable_lock_dir =
          let lock_dir = Workspace.find_lock_dir workspace parent_path in
          Memo.return
            ( workspace
+           , dune_version
            , local_packages
            , { Pkg.Lock.path
              ; lock_dir
@@ -149,6 +151,7 @@ let lock name ~portable_lock_dir =
        | Lock_dir lock_dir ->
          Memo.return
            ( workspace
+           , dune_version
            , local_packages
            , { Pkg.Lock.path
              ; lock_dir = Some lock_dir
@@ -161,6 +164,7 @@ let lock name ~portable_lock_dir =
   in
   Pkg.Lock.solve
     workspace
+    ~dune_version
     ~local_packages
     ~project_pins:Dune_pkg.Pin.DB.empty
     ~solver_env_from_current_system

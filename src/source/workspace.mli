@@ -38,7 +38,6 @@ module Lock_dir : sig
 end
 
 module Tool_group : sig
-
   (** [(inherit (context <name>))]: the group is solved on top of that context's
           lock directory and reuses its packages where possible.
           [shared_packages] forces the dependency closure of the listed packages
