@@ -30,7 +30,10 @@ module Feed : sig
 end
 
 module Manual : sig
-  (** A manual API for constucting a digest without allocating. Not thread safe *)
+  (** Buffered incremental digest construction. Handles have independent state
+      and may be interleaved. Each handle is single-use and consumed by [get]
+      or [reset]; buffers and hashers are pooled across handles. Not
+      thread-safe. *)
   type digest := t
 
   type t
@@ -47,6 +50,11 @@ module Manual : sig
   val option : t -> f:(t -> 'a -> unit) -> 'a option -> unit
   val list : t -> f:(t -> 'a -> unit) -> 'a list -> unit
   val repr : t -> 'a Repr.t -> 'a -> unit
+
+  (** Feed the same representation as [repr t Sexp.repr], using the buffer for
+      atoms and list metadata. *)
+  val sexp : t -> Sexp.t -> unit
+
   val digest : t -> digest -> unit
   val get : t -> digest
 
