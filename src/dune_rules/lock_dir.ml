@@ -146,21 +146,19 @@ let path_prefix =
 let default_path = Path.Build.relative path_prefix default_dir |> Path.build
 let default_source_path = Path.Source.(relative root default_dir)
 
-let dev_tool_to_path_segment dev_tool =
-  dev_tool |> Dev_tool.package_name |> Package_name.to_string |> Path.Local.of_string
-;;
-
 (* This function returns the lock dir that is created outside the build system. *)
-let dev_tool_external_lock_dir dev_tool =
+let tool_external_lock_dir name =
   let external_root =
     Path.Build.root |> Path.build |> Path.to_absolute_filename |> Path.External.of_string
   in
-  let dev_tools_path = Path.External.relative external_root ".dev-tools.locks" in
-  let dev_tool_segment = dev_tool_to_path_segment dev_tool in
-  Path.External.append_local dev_tools_path dev_tool_segment
+  Path.External.relative (Path.External.relative external_root ".dev-tools.locks") name
 ;;
 
-let tool_external_lock_dir (tool : Workspace.Tool_group.t) =
+let dev_tool_external_lock_dir dev_tool =
+  tool_external_lock_dir (Dev_tool.tool_name dev_tool)
+;;
+
+let tool_group_external_lock_dir (tool : Workspace.Tool_group.t) =
   let external_root =
     Path.Build.root |> Path.build |> Path.to_absolute_filename |> Path.External.of_string
   in
@@ -174,15 +172,11 @@ let tool_external_lock_dir (tool : Workspace.Tool_group.t) =
 (* This function returns the lock dir location where the build system can create
    the lock directory. This is where lock files should be loaded from and it
    is populated either by copy rules or the solver running. *)
-let dev_tool_lock_dir dev_tool =
-  (* dev tools always live in default *)
+let tool_lock_dir name =
+  (* tools always live in default *)
   let ctx_name = Context_name.default |> Context_name.to_string in
-  let dev_tool_segment = dev_tool_to_path_segment dev_tool in
-  let lock_dir =
-    Path.Build.L.relative Private_context.t.build_dir [ ctx_name; ".dev-tool-locks" ]
-  in
-  let lock_dir = Path.Build.append_local lock_dir dev_tool_segment in
-  Path.build lock_dir
+  Path.Build.L.relative Private_context.t.build_dir [ ctx_name; ".dev-tool-locks"; name ]
+  |> Path.build
 ;;
 
 let tool_group_lock_dir ctx (group : Workspace.Tool_group.t) =
@@ -198,7 +192,7 @@ let tool_group_lock_dir ctx (group : Workspace.Tool_group.t) =
 ;;
 
 let tool_group_locked group =
-  tool_external_lock_dir group |> Path.external_ |> Path.to_string |> Fpath.exists
+  tool_group_external_lock_dir group |> Path.external_ |> Path.to_string |> Fpath.exists
 ;;
 
 let tool_groups_of_context ctx =
@@ -300,7 +294,7 @@ let of_tool_group ctx group =
     let* () = Build_system.build_dir (tool_group_lock_dir ctx group) in
     let* lock_dir =
       Load.load_exn
-        (tool_external_lock_dir group |> Path.external_)
+        (tool_group_external_lock_dir group |> Path.external_)
         ~provided_packages:(Package_name.Set.singleton Dune_dep.name)
     in
     (match group.lock_dir with
@@ -323,10 +317,10 @@ let of_tool_group ctx group =
             ~hints:[ Pp.textf "Run 'dune tools lock %s'" name ]))
 ;;
 
-let of_dev_tool dev_tool =
-  let path = dev_tool |> dev_tool_external_lock_dir |> Path.external_ in
+let of_tool name =
+  let path = tool_external_lock_dir name |> Path.external_ in
   (* Ensure the internal lock dir is built so copy rules run *)
-  let* () = Build_system.build_dir (dev_tool_lock_dir dev_tool) in
+  let* () = Build_system.build_dir (tool_lock_dir name) in
   Load.load_exn path ~provided_packages:(Package_name.Set.singleton Dune_dep.name)
 ;;
 

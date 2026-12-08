@@ -87,7 +87,7 @@ let lock name ~portable_lock_dir =
        let* workspace = Workspace.workspace ()
        and* dune_version = Source_tree.root_dune_version () in
        let group = find_group workspace name in
-       let path = Path.external_ (Dune_rules.Lock_dir.tool_external_lock_dir group) in
+       let path = Path.external_ (Dune_rules.Lock_dir.tool_group_external_lock_dir group) in
        let root = local_package_of_group group in
        let local_packages = Package_name.Map.singleton root.name root in
        match group.lock_dir with
