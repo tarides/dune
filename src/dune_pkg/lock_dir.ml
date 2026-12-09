@@ -1188,9 +1188,7 @@ let create_latest_version
     | true -> None
     | false -> Some (parent_hash_of_packages parent_packages)
   in
-  let shared_with_parent =
-    Package_name.Set.remove provided_packages Dune_dep.name
-  in
+  let shared_with_parent = Package_name.Set.remove provided_packages Dune_dep.name in
   { version
   ; dependency_hash
   ; parent_hash
@@ -1249,15 +1247,15 @@ let encode_metadata
            [ string "parent_hash"; Local_package.Dependency_hash.encode parent_hash ]
        ])
   @ (match Package_name.Set.is_empty shared_with_parent with
-       | true -> []
-       | false ->
-         [ list
-             sexp
-             (string "shared_with_parent"
-              :: List.map
-                   (Package_name.Set.to_list shared_with_parent)
-                   ~f:Package_name.encode)
-         ])
+     | true -> []
+     | false ->
+       [ list
+           sexp
+           (string "shared_with_parent"
+            :: List.map
+                 (Package_name.Set.to_list shared_with_parent)
+                 ~f:Package_name.encode)
+       ])
   @ (match ocaml with
      | None -> []
      | Some ocaml -> [ list sexp [ string "ocaml"; Package_name.encode (snd ocaml) ] ])
@@ -1301,9 +1299,7 @@ let decode_metadata =
        field_o "dependency_hash" (located Local_package.Dependency_hash.decode)
      and+ parent_hash = field_o "parent_hash" Local_package.Dependency_hash.decode
      and+ shared_with_parent =
-       let+ names =
-         field "shared_with_parent" ~default:[] (repeat Package_name.decode)
-       in
+       let+ names = field "shared_with_parent" ~default:[] (repeat Package_name.decode) in
        Package_name.Set.of_list names
      and+ repos = field "repositories" ~default:Repositories.default Repositories.decode
      and+ expanded_solver_variable_bindings =
@@ -1720,7 +1716,10 @@ struct
       >>| Packages.of_pkg_list
     in
     let result =
-      check_packages packages ~lock_dir_path ~provided_packages
+      check_packages
+        packages
+        ~lock_dir_path
+        ~provided_packages:(Package_name.Set.union provided_packages shared_with_parent)
       |> Result.map ~f:(fun () ->
         { version
         ; dependency_hash

@@ -596,7 +596,7 @@ let%expect_test "encode/decode round trip test with locked repo revision" =
     |}]
 ;;
 
-let%expect_test "a lock dir may depend on packages provided from outside it" =
+let%expect_test "a delta loads with the packages it shares with its parent" =
   let lock_dir_path = Path.of_string "delta_lock_dir" in
   let bar = Package_name.of_string "bar" in
   let foo =
@@ -627,24 +627,10 @@ let%expect_test "a lock dir may depend on packages provided from outside it" =
          ~solved_for_platforms:[]
          ~portable_lock_dir:false)
     |> commit);
-  let load provided_packages =
-    match Lock_dir.read_disk lock_dir_path ~provided_packages with
-    | Ok _ -> print_endline "loaded"
-    | Error msg -> print_endline (User_message.to_string msg)
-  in
-  load provided_with_bar;
-  [%expect {| loaded |}];
-  load provided_packages;
-  [%expect
-    {|
-    File "delta_lock_dir/foo.pkg", line 3, characters 9-12:
-    The package "foo" depends on the package "bar", but "bar" does not appear in
-    the lockdir delta_lock_dir.
-    At least one package dependency is itself not present as a package in
-    the lockdir delta_lock_dir.
-    Hint: This could indicate that the lockdir is corrupted. Delete it and then
-    regenerate it by running: 'dune pkg lock'
-    |}]
+  (match Lock_dir.read_disk lock_dir_path ~provided_packages with
+   | Ok _ -> print_endline "loaded"
+   | Error msg -> print_endline (User_message.to_string msg));
+  [%expect {| loaded |}]
 ;;
 
 let%expect_test "a delta is up to date only against the parent it was solved for" =
