@@ -120,3 +120,11 @@ The delta also records which packages it takes from the parent:
 
   $ grep shared_with_parent _build/.tools.locks/foo/lock.dune
   (shared_with_parent bar)
+
+The delta is copied into the context the group inherits:
+
+  $ dune build _build/_private/default/.tool-locks/foo
+  $ ls _build/_private/default/.tool-locks/foo
+  baz.0.0.1.pkg
+  foo.0.0.1.pkg
+  lock.dune

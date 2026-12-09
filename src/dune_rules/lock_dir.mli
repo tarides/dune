@@ -37,8 +37,12 @@ val tool_group_locked : Workspace.Tool_group.t -> bool
 (** The tool groups whose packages build in the given context. *)
 val tool_groups_of_context : Context_name.t -> Workspace.Tool_group.t list Memo.t
 
-(** Loads a tool group's lock dir for the given context. User error if the
-    group is not locked. *)
+(** [of_tool_group ctx group] loads the lock directory of [group].
+
+    Raises a user error if the group has not been locked yet. For a group
+    that inherits a context, it also raises if that context has been relocked
+    since: the group was solved against the old packages and must be locked
+    again. *)
 val of_tool_group : Context_name.t -> Workspace.Tool_group.t -> t Memo.t
 
 val select_lock_dir : Workspace.Lock_dir_selection.t -> Path.Source.t Memo.t

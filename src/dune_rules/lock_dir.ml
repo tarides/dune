@@ -206,25 +206,8 @@ let tool_groups_of_context ctx =
   List.filter workspace.tool_groups ~f:(fun (group : Workspace.Tool_group.t) ->
     match group.lock_dir with
     | Lock_dir _ -> true
-    | Inherit _ ->
-      ignore ctx;
-      false)
-;;
-
-(* Get the tool group's lock dir *)
-let of_tool_group ctx group =
-  match tool_group_locked group with
-  | false ->
-    let name = Workspace.Tool_group.name group in
-    User_error.raise
-      ~loc:group.loc
-      [ Pp.textf "Tool group %S is not locked." name ]
-      ~hints:[ Pp.textf "Run 'dune tools lock %s'" name ]
-  | true ->
-    let* () = Build_system.build_dir (tool_group_lock_dir ctx group) in
-    Load.load_exn
-      (tool_external_lock_dir group |> Path.external_)
-      ~provided_packages:(Package_name.Set.singleton Dune_dep.name)
+    | Inherit { context = _, parent; shared_packages = _ } ->
+      Context_name.equal parent ctx)
 ;;
 
 let lock_dir_of_source p =
@@ -303,6 +286,42 @@ let get_with_path =
 
 let get ctx = get_with_path ctx >>| Result.map ~f:snd
 let get_exn ctx = get ctx >>| User_error.ok_exn
+
+(* Get the tool group's lock dir *)
+let of_tool_group ctx group =
+  let name = Workspace.Tool_group.name group in
+  match tool_group_locked group with
+  | false ->
+    User_error.raise
+      ~loc:group.loc
+      [ Pp.textf "Tool group %S is not locked." name ]
+      ~hints:[ Pp.textf "Run 'dune tools lock %s'" name ]
+  | true ->
+    let* () = Build_system.build_dir (tool_group_lock_dir ctx group) in
+    let* lock_dir =
+      Load.load_exn
+        (tool_external_lock_dir group |> Path.external_)
+        ~provided_packages:(Package_name.Set.singleton Dune_dep.name)
+    in
+    (match group.lock_dir with
+     | Lock_dir _ -> Memo.return lock_dir
+     | Inherit { context = _, parent_ctx; shared_packages = _ } ->
+       let+ parent = get_exn parent_ctx
+       and+ platform = Sys_vars.solver_env in
+       let parent = packages_on_platform parent ~platform in
+       (match up_to_date lock_dir ~parent with
+        | `Valid -> lock_dir
+        | `Stale ->
+          User_error.raise
+            ~loc:group.loc
+            [ Pp.textf
+                "The lock directory of tool group %S is out of date: the packages of \
+                 context %S have changed since it was locked."
+                name
+                (Context_name.to_string parent_ctx)
+            ]
+            ~hints:[ Pp.textf "Run 'dune tools lock %s'" name ]))
+;;
 
 let of_dev_tool dev_tool =
   let path = dev_tool |> dev_tool_external_lock_dir |> Path.external_ in
