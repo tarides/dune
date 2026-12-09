@@ -277,6 +277,12 @@ The instantiated types described above can be accessed from the function
 descriptions by referencing them as the module specified in optional
 ``generated_types`` field.
 
+The ``ctypes`` field adds generated modules to the stanza, including the
+modules of the programs that generate the stubs. If the stanza has a
+``(modules ...)`` field, these modules and the ``functor`` modules must be
+included in it. When the stub generators are left out, Dune reports an error
+that lists the missing modules.
+
 ``<optional-ctypes-fields>`` are:
 
 - ``(build_flags_resolver <pkg_config|vendored-field>)`` tells Dune how to
@@ -444,8 +450,9 @@ Dune can generate this file for you.
 When enabled, ``dune build @check`` produces a
 `compilation database <https://clang.llvm.org/docs/JSONCompilationDatabase.html>`_
 covering all C and C++ sources declared via ``foreign_stubs``,
-``foreign_library``, and ctypes stanzas in the workspace. The file is promoted
-to the workspace root so that editors can find it without configuration. Running
+``foreign_library``, and ctypes stanzas in the workspace. If there are no
+entries, the database contains an empty JSON array. The file is promoted to the
+workspace root so that editors can find it without configuration. Running
 ``dune clean`` removes it. You can also build the file directly with
 ``dune build compile_commands.json``.
 
