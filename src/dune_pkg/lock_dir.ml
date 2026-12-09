@@ -999,6 +999,7 @@ type t =
   { version : Syntax.Version.t
   ; dependency_hash : (Loc.t * Local_package.Dependency_hash.t) option
   ; parent_hash : Local_package.Dependency_hash.t option
+  ; shared_with_parent : Package_name.Set.t
   ; packages : Packages.t
   ; ocaml : (Loc.t * Package_name.t) option
   ; repos : Repositories.t
@@ -1017,6 +1018,7 @@ let equal
       { version
       ; dependency_hash
       ; parent_hash
+      ; shared_with_parent
       ; packages
       ; ocaml
       ; repos
@@ -1031,6 +1033,7 @@ let equal
        dependency_hash
        t.dependency_hash
   && Option.equal Local_package.Dependency_hash.equal parent_hash t.parent_hash
+  && Package_name.Set.equal shared_with_parent t.shared_with_parent
   && Option.equal (Tuple.T2.equal Loc.equal Package_name.equal) ocaml t.ocaml
   && Repositories.equal repos t.repos
   && Packages.equal packages t.packages
@@ -1046,6 +1049,7 @@ let to_dyn
       { version
       ; dependency_hash
       ; parent_hash
+      ; shared_with_parent
       ; packages
       ; ocaml
       ; repos
@@ -1060,6 +1064,7 @@ let to_dyn
           (Tuple.T2.to_dyn Loc.to_dyn_hum Local_package.Dependency_hash.to_dyn)
           dependency_hash )
     ; "parent_hash", Dyn.option Local_package.Dependency_hash.to_dyn parent_hash
+    ; "shared_with_parent", Package_name.Set.to_dyn shared_with_parent
     ; "packages", Packages.to_dyn packages
     ; "ocaml", Dyn.option (Tuple.T2.to_dyn Loc.to_dyn_hum Package_name.to_dyn) ocaml
     ; "repos", Repositories.to_dyn repos
@@ -1183,9 +1188,13 @@ let create_latest_version
     | true -> None
     | false -> Some (parent_hash_of_packages parent_packages)
   in
+  let shared_with_parent =
+    Package_name.Set.remove provided_packages Dune_dep.name
+  in
   { version
   ; dependency_hash
   ; parent_hash
+  ; shared_with_parent
   ; packages
   ; ocaml
   ; repos = { complete; used }
@@ -1205,6 +1214,7 @@ let encode_metadata
       { version
       ; dependency_hash
       ; parent_hash
+      ; shared_with_parent
       ; ocaml
       ; repos
       ; packages = _
@@ -1238,6 +1248,16 @@ let encode_metadata
            sexp
            [ string "parent_hash"; Local_package.Dependency_hash.encode parent_hash ]
        ])
+  @ (match Package_name.Set.is_empty shared_with_parent with
+       | true -> []
+       | false ->
+         [ list
+             sexp
+             (string "shared_with_parent"
+              :: List.map
+                   (Package_name.Set.to_list shared_with_parent)
+                   ~f:Package_name.encode)
+         ])
   @ (match ocaml with
      | None -> []
      | Some ocaml -> [ list sexp [ string "ocaml"; Package_name.encode (snd ocaml) ] ])
@@ -1267,6 +1287,7 @@ type metadata =
   { ocaml : (Loc.t * Package_name.t) option
   ; dependency_hash : (Loc.t * Local_package.Dependency_hash.t) option
   ; parent_hash : Local_package.Dependency_hash.t option
+  ; shared_with_parent : Package_name.Set.t
   ; repos : Repositories.t
   ; expanded_solver_variable_bindings : Solver_stats.Expanded_variable_bindings.t
   ; solved_for_platforms : (Loc.t * Solver_env.Variables.t list) option
@@ -1279,6 +1300,11 @@ let decode_metadata =
      and+ dependency_hash =
        field_o "dependency_hash" (located Local_package.Dependency_hash.decode)
      and+ parent_hash = field_o "parent_hash" Local_package.Dependency_hash.decode
+     and+ shared_with_parent =
+       let+ names =
+         field "shared_with_parent" ~default:[] (repeat Package_name.decode)
+       in
+       Package_name.Set.of_list names
      and+ repos = field "repositories" ~default:Repositories.default Repositories.decode
      and+ expanded_solver_variable_bindings =
        field
@@ -1293,6 +1319,7 @@ let decode_metadata =
      { ocaml
      ; dependency_hash
      ; parent_hash
+     ; shared_with_parent
      ; repos
      ; expanded_solver_variable_bindings
      ; solved_for_platforms
@@ -1657,6 +1684,7 @@ struct
     let { ocaml
         ; dependency_hash
         ; parent_hash
+        ; shared_with_parent
         ; repos
         ; expanded_solver_variable_bindings
         ; solved_for_platforms
@@ -1697,6 +1725,7 @@ struct
         { version
         ; dependency_hash
         ; parent_hash
+        ; shared_with_parent
         ; packages
         ; ocaml
         ; repos

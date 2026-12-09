@@ -115,3 +115,8 @@ can be told from one solved against the new:
   $ grep hash _build/.tools.locks/foo/lock.dune
   (dependency_hash 36e640fbcda71963e7e2f689f6c96c3e)
   (parent_hash b3cb660270027710370121f26585424d)
+
+The delta also records which packages it takes from the parent:
+
+  $ grep shared_with_parent _build/.tools.locks/foo/lock.dune
+  (shared_with_parent bar)

@@ -114,6 +114,10 @@ type t = private
     (** Hash of the inherited context's packages this lock directory was
         solved against. Only present in the lock directory of an inheriting
         tool group. *)
+  ; shared_with_parent : Package_name.Set.t
+    (** Packages this lock directory depends on but does not contain, because
+        the inherited context provides them. Empty unless this is the lock
+        directory of an inheriting tool group. *)
   ; packages : Packages.t
     (** It's guaranteed that this map will contain an entry for all dependencies
       of all packages in this map. That is, the set of packages is closed under

@@ -123,6 +123,7 @@ let%expect_test "encode/decode round trip test for lockdir with no deps" =
     { version = (0, 1)
     ; dependency_hash = None
     ; parent_hash = None
+    ; shared_with_parent = set {}
     ; packages = map {}
     ; ocaml = None
     ; repos = { complete = true; used = None }
@@ -188,6 +189,7 @@ let%expect_test "encode/decode round trip test for lockdir with simple deps" =
     { version = (0, 1)
     ; dependency_hash = None
     ; parent_hash = None
+    ; shared_with_parent = set {}
     ; packages =
         map
           { "bar" :
@@ -353,6 +355,7 @@ let%expect_test "encode/decode round trip test for lockdir with complex deps" =
     { version = (0, 1)
     ; dependency_hash = None
     ; parent_hash = None
+    ; shared_with_parent = set {}
     ; packages =
         map
           { "a" :
@@ -512,6 +515,7 @@ let%expect_test "encode/decode round trip test with locked repo revision" =
     { version = (0, 1)
     ; dependency_hash = None
     ; parent_hash = None
+    ; shared_with_parent = set {}
     ; packages =
         map
           { "a" :
