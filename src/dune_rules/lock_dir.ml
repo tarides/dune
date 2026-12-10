@@ -204,6 +204,16 @@ let tool_groups_of_context ctx =
       Context_name.equal parent ctx)
 ;;
 
+let find_tool_group name =
+  let+ workspace = Workspace.workspace () in
+  match
+    List.find workspace.tool_groups ~f:(fun group ->
+      String.equal name (Workspace.Tool_group.name group))
+  with
+  | Some group -> group
+  | None -> Code_error.raise "unknown tool group" [ "name", Dyn.string name ]
+;;
+
 let lock_dir_of_source p =
   let local = Path.Source.to_local p in
   Path.Build.append_local path_prefix local |> Path.build
@@ -281,6 +291,13 @@ let get_with_path =
 let get ctx = get_with_path ctx >>| Result.map ~f:snd
 let get_exn ctx = get ctx >>| User_error.ok_exn
 
+let load_tool_group ctx group =
+  let* () = Build_system.build_dir (tool_group_lock_dir ctx group) in
+  Load.load_exn
+    (tool_group_external_lock_dir group |> Path.external_)
+    ~provided_packages:(Package_name.Set.singleton Dune_dep.name)
+;;
+
 (* Get the tool group's lock dir *)
 let of_tool_group ctx group =
   let name = Workspace.Tool_group.name group in
@@ -291,12 +308,7 @@ let of_tool_group ctx group =
       [ Pp.textf "Tool group %S is not locked." name ]
       ~hints:[ Pp.textf "Run 'dune tools lock %s'" name ]
   | true ->
-    let* () = Build_system.build_dir (tool_group_lock_dir ctx group) in
-    let* lock_dir =
-      Load.load_exn
-        (tool_group_external_lock_dir group |> Path.external_)
-        ~provided_packages:(Package_name.Set.singleton Dune_dep.name)
-    in
+    let* lock_dir = load_tool_group ctx group in
     (match group.lock_dir with
      | Lock_dir _ -> Memo.return lock_dir
      | Inherit { context = _, parent_ctx; shared_packages = _ } ->

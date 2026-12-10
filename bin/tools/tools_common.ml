@@ -146,13 +146,29 @@ let env_command =
             ~doc:(Some "Print command for the fish shell rather than POSIX shells"))
     in
     let _common, config = Common.init builder in
-    let lock_dir_bin_dirs =
+    let lock_dir_bin_dirs, tool_group_bin_dirs =
       Scheduler_setup.no_build_no_rpc ~config (fun () ->
         Memo.run
-          (Dune_rules.Pkg_rules.bin_paths_for_packages
-             ~packages:Package.Name.Selection.All
-             Context_name.default))
+          (let open Memo.O in
+           let+ lock_dir_bin_dirs =
+             Dune_rules.Pkg_rules.bin_paths_for_packages
+               ~packages:Package.Name.Selection.All
+               Context_name.default
+           and+ workspace = Workspace.workspace () in
+           let tool_group_bin_dirs =
+             List.concat_map workspace.tool_groups ~f:(fun group ->
+               let name = Workspace.Tool_group.name group in
+               List.map
+                 group.tools
+                 ~f:(fun (_, { Dune_lang.Package_dependency.name = package; _ }) ->
+                   Path.Build.L.relative
+                     (Pkg_dev_tool.universe_install_path name)
+                     [ Package.Name.to_string package; "target"; "bin" ]
+                   |> Path.build))
+           in
+           lock_dir_bin_dirs, tool_group_bin_dirs))
     in
+    let dev_tool_bin_dirs = tool_group_bin_dirs @ dev_tool_bin_dirs in
     if fish
     then (
       let space_separated_paths =

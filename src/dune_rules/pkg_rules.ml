@@ -57,11 +57,14 @@ module Package_universe = struct
   type t =
     | Dependencies of Context_name.t
     | Tool of string
+    | Tool_group of Context_name.t * string
 
   let equal a b =
     match a, b with
     | Dependencies a, Dependencies b -> Context_name.equal a b
     | Tool a, Tool b -> String.equal a b
+    | Tool_group (ctx, name), Tool_group (ctx', name') ->
+      Context_name.equal ctx ctx' && String.equal name name'
     | _ -> false
   ;;
 
@@ -70,6 +73,8 @@ module Package_universe = struct
     | Dependencies context_name ->
       Tuple.T2.hash Int.hash Context_name.hash (0, context_name)
     | Tool name -> Tuple.T2.hash Int.hash String.hash (1, name)
+    | Tool_group (ctx, name) ->
+      Tuple.T3.hash Int.hash Context_name.hash String.hash (2, ctx, name)
   ;;
 
   let repr =
@@ -80,10 +85,16 @@ module Package_universe = struct
           (Repr.view Repr.string ~to_:Context_name.to_string)
           ~proj:(function
           | Dependencies context -> Some context
-          | Tool _ -> None)
+          | Tool _ | Tool_group _ -> None)
       ; Repr.case "Tool" Repr.string ~proj:(function
           | Tool name -> Some name
-          | Dependencies _ -> None)
+          | Dependencies _ | Tool_group _ -> None)
+      ; Repr.case
+          "Tool_group"
+          (Repr.pair (Repr.view Repr.string ~to_:Context_name.to_string) Repr.string)
+          ~proj:(function
+            | Tool_group (ctx, name) -> Some (ctx, name)
+            | Dependencies _ | Tool _ -> None)
       ]
   ;;
 
@@ -94,18 +105,29 @@ module Package_universe = struct
     | Tool _ ->
       (* Tools can only be built in the default context. *)
       Context_name.default
+    | Tool_group (ctx, _) -> ctx
   ;;
 
   let lock_dir_path t =
     match t with
     | Dependencies ctx -> Lock_dir.get_path ctx
     | Tool name -> Lock_dir.tool_lock_dir name |> Option.some |> Memo.return
+    | Tool_group (ctx, name) ->
+      let+ group = Lock_dir.find_tool_group name in
+      Some (Lock_dir.tool_group_lock_dir ctx group)
   ;;
 
   let lock_dir t =
     match t with
     | Dependencies ctx -> Lock_dir.get_exn ctx
     | Tool name -> Lock_dir.of_tool name
+    | Tool_group (ctx, name) ->
+      Lock_dir.find_tool_group name >>= Lock_dir.of_tool_group ctx
+  ;;
+
+  let parent = function
+    | Dependencies _ | Tool _ -> None
+    | Tool_group (ctx, _) -> Some (Dependencies ctx)
   ;;
 end
 
@@ -160,6 +182,10 @@ module Paths = struct
           Private_context.t.build_dir
           [ Context_name.to_string ctx; ".pkg" ]
       | Tool name -> Pkg_dev_tool.universe_install_path name
+      | Tool_group (ctx, name) ->
+        Path.Build.L.relative
+          Private_context.t.build_dir
+          [ Context_name.to_string ctx; Pkg_dev_tool.install_path_base_dir_name; name ]
     in
     let root = Path.Build.relative universe_root (Package.Name.to_string name) in
     of_root name ~root ~relative:Path.Build.relative
@@ -1083,6 +1109,7 @@ module DB = struct
     type entry =
       { pkg : Pkg.t
       ; deps : dep list
+      ; shared_deps : (Loc.t * Package.Name.t) list
       ; has_dune_dep : bool
       }
 
@@ -1105,28 +1132,31 @@ module DB = struct
         Package.Name.Table.find_or_add cache pkg.info.name ~f:(fun name ->
           let seen_set = Package.Name.Set.add seen_set name in
           let seen_list = pkg :: seen_list in
-          let has_dune_dep, deps =
+          let has_dune_dep, deps, shared_deps =
             Dune_pkg.Lock_dir.Conditional_choice.choose_for_platform pkg.depends ~platform
             |> Option.value ~default:[]
             |> List.fold_right
-                 ~init:(false, [])
+                 ~init:(false, [], [])
                  ~f:
                    (fun
                      { Dune_pkg.Lock_dir.Dependency.name; loc = dep_loc }
-                     (has_dune_dep, acc)
+                     (has_dune_dep, acc, shared)
                    ->
                    match
                      ( Dune_lang.Package_name.equal name Dune_dep.name
                      , Package.Name.Set.mem system_provided name )
                    with
-                   | true, _ -> true, acc
-                   | false, true -> has_dune_dep, acc
+                   | true, _ -> true, acc, shared
+                   | false, true -> has_dune_dep, acc, shared
                    | _, false ->
-                     let dep_pkg = Package.Name.Map.find_exn pkgs_by_name name in
-                     let (_ : entry) = compute_entry dep_pkg ~seen_set ~seen_list in
-                     has_dune_dep, { dep_pkg; dep_loc } :: acc)
+                     (match Package.Name.Set.mem lock_dir.shared_with_parent name with
+                      | true -> has_dune_dep, acc, (dep_loc, name) :: shared
+                      | false ->
+                        let dep_pkg = Package.Name.Map.find_exn pkgs_by_name name in
+                        let (_ : entry) = compute_entry dep_pkg ~seen_set ~seen_list in
+                        has_dune_dep, { dep_pkg; dep_loc } :: acc, shared))
           in
-          { pkg; deps; has_dune_dep })
+          { pkg; deps; shared_deps; has_dune_dep })
       in
       Package.Name.Map.map
         pkgs_by_name
@@ -1153,7 +1183,7 @@ module DB = struct
         (fun universe ->
            let* () =
              match (universe : Package_universe.t) with
-             | Tool _ -> Memo.return ()
+             | Tool _ | Tool_group _ -> Memo.return ()
              | Dependencies ctx ->
                Per_context.valid ctx
                >>= (function
@@ -1231,6 +1261,7 @@ end = struct
             ; enabled_on_platforms = _
             }
         ; deps
+        ; shared_deps
         ; has_dune_dep
         } ->
       let* platform = Lock_dir.Sys_vars.solver_env in
@@ -1240,6 +1271,13 @@ end = struct
       let* depends =
         Memo.parallel_map deps ~f:(fun { DB.Pkg_table.dep_pkg; dep_loc } ->
           resolve db dep_loc dep_pkg.info.name package_universe)
+      and+ shared_depends =
+        match Package_universe.parent package_universe with
+        | None -> Memo.return []
+        | Some parent ->
+          let* parent_db = DB.get parent in
+          Memo.parallel_map shared_deps ~f:(fun (loc, name) ->
+            resolve parent_db loc name parent)
       and+ files_dir =
         let+ lock_dir_path =
           Package_universe.lock_dir_path package_universe >>| Option.value_exn
@@ -1261,7 +1299,7 @@ end = struct
         { Pkg.id
         ; build_command
         ; install_command
-        ; depends
+        ; depends = depends @ shared_depends
         ; depends_on_dune = has_dune_dep
         ; depexts
         ; paths
@@ -2164,10 +2202,23 @@ let setup_rules ~components ~dir ctx =
   assert (String.equal Pkg_dev_tool.install_path_base_dir_name ".dev-tool");
   match Context_name.is_default ctx, components with
   | true, [ ".dev-tool"; name ] ->
-    let (_ : Pkg_dev_tool.t) =
-      Package.Name.of_string name |> Pkg_dev_tool.of_package_name
+    let* groups = Lock_dir.tool_groups_of_context ctx in
+    let inherits_ctx (group : Workspace.Tool_group.t) =
+      String.equal (Workspace.Tool_group.name group) name
+      &&
+      match group.lock_dir with
+      | Inherit _ -> true
+      | Lock_dir _ -> false
     in
-    let package_universe = Package_universe.Tool name in
+    let package_universe =
+      match List.exists groups ~f:inherits_ctx with
+      | true -> Package_universe.Tool_group (ctx, name)
+      | false ->
+        let (_ : Pkg_dev_tool.t) =
+          Package.Name.of_string name |> Pkg_dev_tool.of_package_name
+        in
+        Package_universe.Tool name
+    in
     let* db = DB.get package_universe in
     setup_package_rules db ~package_universe (Package.Name.Map.keys db.pkg_table)
   | true, [ ".dev-tool" ] -> Gen_rules.make_empty ~dir Subdir_set.all |> Memo.return
