@@ -27,7 +27,7 @@ let print_image (width, height) image =
   done
 ;;
 
-let%expect_test "scroll offsets currently fail to move cached content" =
+let%expect_test "scroll offsets move content, resize, and shrink cleanly" =
   let body =
     Lwd.var
       (Ui.atom
@@ -74,15 +74,15 @@ let%expect_test "scroll offsets currently fail to move cached content" =
     |abcd |
     |klmn |
     |     |
-    |abcd |
     |klmn |
+    |uvwx |
     |     |
-    |abcd |
-    |klmn |
+    |qrst |
+    |0123 |
     |     |
-    |abcdefg |
-    |klmnopq |
-    |uvwxyz0 |
+    |nopqrst |
+    |xyz0123 |
+    |789ABCD |
     |        |
     |abcdefg |
     |klmnopq |
@@ -95,7 +95,7 @@ let%expect_test "scroll offsets currently fail to move cached content" =
     |}]
 ;;
 
-let%expect_test "scrollbar input currently fails to move cached content" =
+let%expect_test "scrollbar input moves content" =
   let image =
     List.init 20 ~f:(fun row ->
       I.string A.empty (Printf.sprintf "%02d abcdefghijklmnop" row))
@@ -154,23 +154,23 @@ let%expect_test "scrollbar input currently fails to move cached content" =
     {|
     top row: 00
     handled: true
-    top row: 00
+    top row: 01
     handled: true
-    top row: 00
-    handled: true
-    handled: true
-    top row: 00
-    handled: true
-    top row: 00
-    handled: true
-    top row: 00
-    handled: true
-    top row: 00
+    top row: 02
     handled: true
     handled: true
-    top row: 00
+    top row: 15
     handled: true
-    top row: 00
+    top row: 14
+    handled: true
+    top row: ab
+    handled: true
+    top row:  a
+    handled: true
+    handled: true
+    top row: hi
+    handled: true
+    top row: ef
     handled: false
     |}]
 ;;
@@ -179,37 +179,36 @@ let%expect_test "help toggles and dismisses on keyboard and mouse input" =
   List.iter
     [ 40, 12; 8, 3 ]
     ~f:(fun (width, height) ->
-      let root =
-        Lwd.observe
-          (Help_box.make
-             ~helper_attr:A.empty
-             ~divider_attr:A.empty
-             ~help_screen_lines:[ "Help goes here" ]
-             ~width
-             ~height)
+      let term_size = Lwd.var (width, height) in
+      let { Help_box.ui; toggle } =
+        Help_box.make
+          ~helper_attr:A.empty
+          ~divider_attr:A.empty
+          ~help_screen_lines:[ "Help goes here" ]
+          ~term_size:(Lwd.get term_size)
       in
+      let root = Lwd.observe ui in
       let renderer = Renderer.make () in
       let draw () =
-        let { Help_box.ui; toggle } = Lwd.quick_sample root in
+        let ui = Lwd.quick_sample root in
         Renderer.update renderer (width, height) ui;
         printfn
           "hidden: %b"
-          (String.is_empty (String.trim (plain_image (Renderer.image renderer))));
-        toggle
+          (String.is_empty (String.trim (plain_image (Renderer.image renderer))))
       in
-      let toggle = draw () in
+      draw ();
       toggle ();
-      let _toggle = draw () in
+      draw ();
       printfn
         "key handled: %b"
         (Renderer.dispatch_key renderer (`ASCII 'x', []) = `Handled);
-      let toggle = draw () in
+      draw ();
       toggle ();
-      let _toggle = draw () in
+      draw ();
       printfn
         "click handled: %b"
         (Renderer.dispatch_mouse renderer (`Press `Left, (0, 0), []) = `Handled);
-      let _toggle = draw () in
+      draw ();
       Lwd.quick_release root);
   [%expect
     {|
@@ -286,4 +285,72 @@ let%expect_test "single scrollbars and cross-axis scrollbar visibility" =
     |klmno |
     |      |
     |}]
+;;
+
+let%expect_test "scrollbox on degenerate viewports" =
+  List.iter
+    [ Ui.empty, (0, 0)
+    ; Ui.empty, (1, 1)
+    ; Ui.atom (I.string A.empty "abcdef"), (0, 0)
+    ; Ui.atom (I.vcat [ I.string A.empty "abcdef"; I.string A.empty "ghijkl" ]), (1, 1)
+    ]
+    ~f:(fun (body, size) ->
+      let root =
+        Lwd.observe (Scrollbox.make (Lwd.var Scrollbox.State.init) (Lwd.return body))
+      in
+      let renderer = Renderer.make () in
+      let rec stabilize () =
+        let { Scrollbox.ui; _ } = Lwd.quick_sample root in
+        Renderer.update renderer size ui;
+        if Lwd.is_damaged root then stabilize () else Renderer.image renderer
+      in
+      (match stabilize () with
+       | image -> printfn "%dx%d" (I.width image) (I.height image)
+       | exception exn -> printfn "raised: %s" (Printexc.to_string exn));
+      Lwd.quick_release root);
+  [%expect
+    {|
+    0x0
+    1x1
+    0x0
+    1x1 |}]
+;;
+
+let%expect_test "help overlay intercepts keys over background pane" =
+  let bg_count = ref 0 in
+  let background =
+    Ui.atom (I.string A.empty "background")
+    |> Ui.keyboard_area (function
+      | `ASCII 'm', _ ->
+        incr bg_count;
+        `Handled
+      | _ -> `Unhandled)
+  in
+  let { Help_box.ui = help_ui; toggle } =
+    Help_box.make
+      ~helper_attr:A.empty
+      ~divider_attr:A.empty
+      ~help_screen_lines:[ "Help goes here" ]
+      ~term_size:(Lwd.return (40, 12))
+  in
+  let root = Lwd.observe (Lwd.map help_ui ~f:(fun ui -> Ui.zcat [ background; ui ])) in
+  let renderer = Renderer.make () in
+  let draw () =
+    let ui = Lwd.quick_sample root in
+    Renderer.update renderer (40, 12) ui
+  in
+  draw ();
+  toggle ();
+  draw ();
+  ignore (Renderer.dispatch_key renderer (`ASCII 'm', []));
+  draw ();
+  let help_still_visible =
+    not (String.equal (String.trim (plain_image (Renderer.image renderer))) "background")
+  in
+  printfn
+    "background handled 'm': %d, help still visible: %b"
+    !bg_count
+    help_still_visible;
+  Lwd.quick_release root;
+  [%expect {| background handled 'm': 0, help still visible: false |}]
 ;;

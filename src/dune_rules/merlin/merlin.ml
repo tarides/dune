@@ -833,8 +833,8 @@ module Unprocessed = struct
      for its elaboration by [process]. *)
   type config =
     { stdlib_dir : Path.t
-    ; requires_compile : Lib.t list Resolve.t
-    ; requires_hidden : Lib.t list Resolve.t
+    ; requires_compile : Lib.t list Resolve.Memo.t
+    ; requires_hidden : Lib.t list Resolve.Memo.t
     ; flags : string list Action_builder.t
     ; preprocess :
         Preprocess.Without_instrumentation.t Preprocess.t Module_reference.Per_item.t
@@ -1134,21 +1134,24 @@ module Unprocessed = struct
     let context = Super_context.context sctx in
     let* pp_config, pp_config_deps = pp_config_and_deps t context ~expander in
     let* (), preprocessor_deps =
-      let env, _sandbox =
-        Dep_conf_eval.unnamed
-          Sandbox_config.no_special_requirements
-          ~expander
-          preprocessor_deps
-      in
-      let* _, deps =
-        Action_builder.of_memo (Action_builder.evaluate_and_collect_deps env)
-      in
-      if
-        Dep.Set.for_all deps ~f:(function
-          | File _ | File_selector _ -> true
-          | Env _ | Alias _ | Universe -> false)
-      then ppx_deps_of_builder (Action_builder.ignore env)
-      else Action_builder.return ((), None)
+      match preprocessor_deps with
+      | [] -> Action_builder.return ((), Some Path.Set.empty)
+      | _ :: _ ->
+        let env, _sandbox =
+          Dep_conf_eval.unnamed
+            Sandbox_config.no_special_requirements
+            ~expander
+            preprocessor_deps
+        in
+        let* _, deps =
+          Action_builder.of_memo (Action_builder.evaluate_and_collect_deps env)
+        in
+        if
+          Dep.Set.for_all deps ~f:(function
+            | File _ | File_selector _ -> true
+            | Env _ | Alias _ | Universe -> false)
+        then ppx_deps_of_builder (Action_builder.ignore env)
+        else Action_builder.return ((), None)
     in
     let pp_deps = Processed.union_pp_deps pp_config_deps preprocessor_deps in
     let+ config, indexes_digest =
@@ -1165,8 +1168,10 @@ module Unprocessed = struct
            | stdlib_dir :: _ -> Some stdlib_dir)
       in
       let* requires_compile =
-        let requires_compile =
-          Resolve.peek requires_compile |> Result.value ~default:[]
+        let* requires_compile =
+          Resolve.Memo.peek requires_compile
+          |> Memo.map ~f:(Result.value ~default:[])
+          |> Action_builder.of_memo
         in
         match for_ with
         | Ocaml -> Action_builder.return requires_compile
@@ -1203,7 +1208,11 @@ module Unprocessed = struct
       and+ deps_src_dirs, deps_obj_dirs, deps_cmt_dirs =
         add_lib_dirs sctx ~for_ requires_compile
       and+ hidden_src_dirs, hidden_obj_dirs, hidden_cmt_dirs =
-        let requires_hidden = Resolve.peek requires_hidden |> Result.value ~default:[] in
+        let* requires_hidden =
+          Resolve.Memo.peek requires_hidden
+          |> Memo.map ~f:(Result.value ~default:[])
+          |> Action_builder.of_memo
+        in
         add_lib_dirs sctx ~for_ requires_hidden
       in
       let parameters = Resolve.peek parameters |> Result.value ~default:[] in
