@@ -67,6 +67,15 @@ val load_tool_group : Context_name.t -> Workspace.Tool_group.t -> t Memo.t
     again. *)
 val of_tool_group : Context_name.t -> Workspace.Tool_group.t -> t Memo.t
 
+(** [tool_group_status ctx group] says whether the lock directory of [group]
+    can be used, without raising when it cannot. It may be missing, or out of
+    date because the context the group inherits from has been relocked since;
+    in that case the name of that context is given. *)
+val tool_group_status
+  :  Context_name.t
+  -> Workspace.Tool_group.t
+  -> [ `Unlocked | `Stale of Context_name.t | `Valid of t ] Memo.t
+
 val select_lock_dir : Workspace.Lock_dir_selection.t -> Path.Source.t Memo.t
 
 (** Returns the lock directories present in the given workspace. *)

@@ -149,12 +149,29 @@ let tool_group_binary sctx ~prog =
   let* binaries =
     Dune_rules.Lock_dir.tool_groups_of_context context
     >>= Memo.List.filter_map ~f:(fun (group : Workspace.Tool_group.t) ->
-      match group.lock_dir, Dune_rules.Lock_dir.tool_group_locked group with
-      | Lock_dir _, _ | Inherit _, false -> Memo.return None
-      | Inherit _, true ->
-        let+ binaries = Dune_rules.Pkg_rules.tool_group_binaries context group in
-        Filename.Map.find binaries (Filename.of_string_exn prog)
-        |> Option.map ~f:(fun path -> group, path))
+      match group.lock_dir with
+      | Lock_dir _ -> Memo.return None
+      | Inherit _ ->
+        Dune_rules.Lock_dir.tool_group_status context group
+        >>= (function 
+        | `Unlocked -> Memo.return None
+        | `Stale parent ->
+          let name = Workspace.Tool_group.name group in
+          User_warning.emit
+          ~loc:group.loc
+          ~hints:[Pp.textf "Run 'dune tools lock %s'" name]
+          [Pp.textf "Skipping tool group %S: its lock directory is out of date, the \
+                    packages of context %S have changed since it was locked."
+                    name
+                    (Context_name.to_string parent)
+                    ];
+                    Memo.return None
+          | `Valid _ ->
+            let+ binaries = Dune_rules.Pkg_rules.tool_group_binaries context group in
+            Filename.Map.find binaries (Filename.of_string_exn prog)
+            |> Option.map ~f:(fun path -> group, path)
+        )
+      )
   in
   match binaries with
   | [] -> Memo.return None
