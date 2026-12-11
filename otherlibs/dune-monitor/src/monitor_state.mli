@@ -1,0 +1,101 @@
+open Import
+
+module Tab : sig
+  type t =
+    | Diagnostics
+    | Jobs
+    | Trace
+
+  val equal : t -> t -> bool
+  val label : t -> string
+end
+
+module Connection : sig
+  type t =
+    | Waiting of int
+    | Connected
+    | Disconnected
+end
+
+module Rpc_health : sig
+  type t =
+    | Unknown
+    | Healthy of { latency : Time.Span.t }
+    | Unresponsive of { pending : Time.Span.t }
+
+  val equal : t -> t -> bool
+end
+
+module Trace_summary : sig
+  type cache_stats =
+    { hits : int
+    ; misses : int
+    }
+
+  type t =
+    { total_events : int
+    ; cache_stats : cache_stats option
+    ; last_heap_words : int option
+    ; last_maxrss : int option
+    ; watcher_warning : Trace_event.Watcher_warning.t option
+    ; trace_path : Path.External.t option
+    }
+end
+
+module Action : sig
+  type t =
+    | Promote_files of string list
+    | Promote_all
+    | Format
+    | Runtest
+    | Flush_file_watcher
+    | Shutdown
+end
+
+module Toast : sig
+  type kind =
+    | Info
+    | Error
+
+  type t =
+    { kind : kind
+    ; message : string
+    }
+end
+
+type t
+
+val create : unit -> t
+val diagnostics : t -> Dune_rpc.Private.Diagnostic.t list Lwd.t
+val jobs : t -> Dune_rpc.Private.Job.t list Lwd.t
+val trace_events : t -> Trace_event.t list Lwd.t
+val trace_summary : t -> Trace_summary.t Lwd.t
+val active_tab : t -> Tab.t Lwd.t
+val now : t -> float Lwd.t
+val toast : t -> Toast.t option Lwd.t
+val set_toast : t -> Toast.t option -> unit
+val enqueue_action : t -> Action.t -> unit
+val next_action : t -> Action.t option Lwt.t
+val rpc_health : t -> Rpc_health.t Lwd.t
+val set_connection : t -> Connection.t -> unit
+val set_rpc_health : t -> Rpc_health.t -> unit
+val set_progress : t -> Dune_rpc.Private.Progress.t -> unit
+
+val apply_diagnostics
+  :  t
+  -> Dune_rpc.Private.Diagnostic.Event.t list
+  -> [ `Add_only of Dune_rpc.Private.Diagnostic.t list | `Refresh ]
+
+val apply_jobs : t -> Dune_rpc.Private.Job.Event.t list -> unit
+val clear_rpc_state : t -> unit
+val set_trace_path : t -> Path.External.t option -> unit
+val reset_trace : t -> unit
+val add_trace_events : t -> Trace_event.t list -> unit
+val set_active_tab : t -> Tab.t -> unit
+val next_tab : t -> unit
+val set_now : t -> float -> unit
+val current_diagnostics : t -> Dune_rpc.Private.Diagnostic.t list
+val current_job_count : t -> int
+val is_in_progress : t -> bool
+val status_pp : t -> User_message.Style.t Pp.t Lwd.t
+val format_status_plain : t -> User_message.Style.t Pp.t

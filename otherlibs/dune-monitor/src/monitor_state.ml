@@ -1,0 +1,526 @@
+open Import
+module Diagnostic = Dune_rpc.Private.Diagnostic
+module Job = Dune_rpc.Private.Job
+module Progress = Dune_rpc.Private.Progress
+
+module Diagnostic_id_map = Map.Make (struct
+    include Diagnostic.Id
+
+    let to_dyn t = Dyn.int (Diagnostic.Id.hash t)
+  end)
+
+module Job_id_map = Map.Make (struct
+    include Job.Id
+
+    let to_dyn t = Dyn.int (Job.Id.hash t)
+  end)
+
+module Tab = struct
+  type t =
+    | Diagnostics
+    | Jobs
+    | Trace
+
+  let equal a b =
+    match a, b with
+    | Diagnostics, Diagnostics | Jobs, Jobs | Trace, Trace -> true
+    | _, _ -> false
+  ;;
+
+  let next = function
+    | Diagnostics -> Jobs
+    | Jobs -> Trace
+    | Trace -> Diagnostics
+  ;;
+
+  let label = function
+    | Diagnostics -> "Diagnostics"
+    | Jobs -> "Jobs"
+    | Trace -> "Trace"
+  ;;
+end
+
+module Connection = struct
+  type t =
+    | Waiting of int
+    | Connected
+    | Disconnected
+end
+
+module Rpc_health = struct
+  type t =
+    | Unknown
+    | Healthy of { latency : Time.Span.t }
+    | Unresponsive of { pending : Time.Span.t }
+
+  let equal a b =
+    match a, b with
+    | Unknown, Unknown -> true
+    | Healthy { latency = a }, Healthy { latency = b } ->
+      Ordering.is_eq (Time.Span.compare a b)
+    | Unresponsive { pending = a }, Unresponsive { pending = b } ->
+      Ordering.is_eq (Time.Span.compare a b)
+    | _, _ -> false
+  ;;
+end
+
+module Trace_summary = struct
+  type cache_stats =
+    { hits : int
+    ; misses : int
+    }
+
+  type t =
+    { total_events : int
+    ; cache_stats : cache_stats option
+    ; last_heap_words : int option
+    ; last_maxrss : int option
+    ; watcher_warning : Trace_event.Watcher_warning.t option
+    ; trace_path : Path.External.t option
+    }
+
+  let empty =
+    { total_events = 0
+    ; cache_stats = None
+    ; last_heap_words = None
+    ; last_maxrss = None
+    ; watcher_warning = None
+    ; trace_path = None
+    }
+  ;;
+end
+
+module Action = struct
+  type t =
+    | Promote_files of string list
+    | Promote_all
+    | Format
+    | Runtest
+    | Flush_file_watcher
+    | Shutdown
+end
+
+module Toast = struct
+  type kind =
+    | Info
+    | Error
+
+  type t =
+    { kind : kind
+    ; message : string
+    }
+end
+
+let max_trace_events = 500
+
+type build_timing =
+  { run : int option
+  ; started_at : float option
+  ; action_duration : float
+  }
+
+type completed_timing =
+  { run : int option
+  ; duration : float option
+  ; action_duration : float
+  }
+
+type t =
+  { connection : Connection.t Lwd.var
+  ; progress : Progress.t Lwd.var
+  ; mutable last_in_progress : build_timing option
+  ; last_completed : completed_timing option Lwd.var
+  ; mutable diagnostics_map : Diagnostic.t Diagnostic_id_map.t
+  ; diagnostics : Diagnostic.t list Lwd.var
+  ; mutable jobs_map : Job.t Job_id_map.t
+  ; jobs : Job.t list Lwd.var
+  ; trace_events : Trace_event.t list Lwd.var
+  ; trace_summary : Trace_summary.t Lwd.var
+  ; active_tab : Tab.t Lwd.var
+  ; now : float Lwd.var
+  ; toast : Toast.t option Lwd.var
+  ; action_stream : Action.t Lwt_stream.t
+  ; push_action : Action.t option -> unit
+  ; rpc_health : Rpc_health.t Lwd.var
+  }
+
+let create () =
+  let action_stream, push_action = Lwt_stream.create () in
+  { connection = Lwd.var (Connection.Waiting 0)
+  ; progress = Lwd.var Progress.Waiting
+  ; last_in_progress = None
+  ; last_completed = Lwd.var None
+  ; diagnostics_map = Diagnostic_id_map.empty
+  ; diagnostics = Lwd.var []
+  ; jobs_map = Job_id_map.empty
+  ; jobs = Lwd.var []
+  ; trace_events = Lwd.var []
+  ; trace_summary = Lwd.var Trace_summary.empty
+  ; active_tab = Lwd.var Tab.Diagnostics
+  ; now = Lwd.var (Unix.gettimeofday ())
+  ; toast = Lwd.var None
+  ; action_stream
+  ; push_action
+  ; rpc_health = Lwd.var Rpc_health.Unknown
+  }
+;;
+
+let diagnostics t = Lwd.get t.diagnostics
+let jobs t = Lwd.get t.jobs
+let trace_events t = Lwd.get t.trace_events
+let trace_summary t = Lwd.get t.trace_summary
+let active_tab t = Lwd.get t.active_tab
+let now t = Lwd.get t.now
+let toast t = Lwd.get t.toast
+let set_toast t toast = Lwd.set t.toast toast
+
+let enqueue_action t action =
+  match Lwd.peek t.connection with
+  | Connected -> t.push_action (Some action)
+  | Waiting _ | Disconnected ->
+    set_toast
+      t
+      (Some { Toast.kind = Error; message = "Not connected to Dune RPC server." })
+;;
+
+let next_action t = Lwt_stream.get t.action_stream
+let rpc_health t = Lwd.get t.rpc_health
+
+let set_rpc_health t health =
+  if not (Rpc_health.equal (Lwd.peek t.rpc_health) health)
+  then Lwd.set t.rpc_health health
+;;
+
+let set_connection t conn =
+  (match (conn : Connection.t) with
+   | Disconnected ->
+     t.jobs_map <- Job_id_map.empty;
+     Lwd.set t.jobs [];
+     set_rpc_health t Unknown
+   | Waiting _ | Connected -> ());
+  Lwd.set t.connection conn
+;;
+
+let set_progress t progress =
+  (match (progress : Progress.t) with
+   | In_progress { run; started_at; action_duration; _ } ->
+     t.last_in_progress <- Some { run; started_at; action_duration }
+   | Success | Failed ->
+     (match t.last_in_progress with
+      | None -> ()
+      | Some { run; started_at; action_duration } ->
+        let now = Lwd.peek t.now in
+        let duration =
+          Option.map started_at ~f:(fun started -> Float.max 0.0 (now -. started))
+        in
+        Lwd.set t.last_completed (Some { run; duration; action_duration });
+        t.last_in_progress <- None)
+   | Waiting | Interrupted -> t.last_in_progress <- None);
+  Lwd.set t.progress progress
+;;
+
+let apply_diagnostics t events =
+  let mode, map =
+    List.fold_left
+      events
+      ~init:(`Add_only [], t.diagnostics_map)
+      ~f:(fun (mode, acc) event ->
+        match (event : Diagnostic.Event.t) with
+        | Remove diag -> `Refresh, Diagnostic_id_map.remove acc diag.id
+        | Add diag ->
+          let mode =
+            match mode with
+            | `Add_only diags -> `Add_only (diag :: diags)
+            | `Refresh -> `Refresh
+          in
+          mode, Diagnostic_id_map.set acc diag.id diag)
+  in
+  t.diagnostics_map <- map;
+  Lwd.set t.diagnostics (Diagnostic_id_map.values map);
+  match mode with
+  | `Add_only diags -> `Add_only (List.rev diags)
+  | `Refresh -> `Refresh
+;;
+
+let apply_jobs t events =
+  let map =
+    List.fold_left events ~init:t.jobs_map ~f:(fun acc event ->
+      match (event : Job.Event.t) with
+      | Start job -> Job_id_map.set acc (Job.id job) job
+      | Stop id -> Job_id_map.remove acc id)
+  in
+  t.jobs_map <- map;
+  Lwd.set t.jobs (Job_id_map.values map)
+;;
+
+let clear_rpc_state t =
+  t.diagnostics_map <- Diagnostic_id_map.empty;
+  t.jobs_map <- Job_id_map.empty;
+  t.last_in_progress <- None;
+  Lwd.set t.last_completed None;
+  Lwd.set t.diagnostics [];
+  Lwd.set t.jobs [];
+  Lwd.set t.progress Progress.Waiting;
+  set_rpc_health t Unknown;
+  Lwt_stream.junk_available t.action_stream
+;;
+
+let set_trace_path t trace_path =
+  let summary = Lwd.peek t.trace_summary in
+  Lwd.set t.trace_summary { summary with trace_path }
+;;
+
+let reset_trace t =
+  let summary = Lwd.peek t.trace_summary in
+  Lwd.set t.trace_events [];
+  Lwd.set t.trace_summary { Trace_summary.empty with trace_path = summary.trace_path }
+;;
+
+let add_trace_events t = function
+  | [] -> ()
+  | new_events ->
+    let events, summary =
+      List.fold_left
+        new_events
+        ~init:(Lwd.peek t.trace_events, Lwd.peek t.trace_summary)
+        ~f:(fun (events, (s : Trace_summary.t)) (event : Trace_event.t) ->
+          let cache_stats =
+            match event.kind with
+            | Cache { hit = true; _ } ->
+              let prev = Option.value s.cache_stats ~default:{ hits = 0; misses = 0 } in
+              Some { prev with hits = prev.hits + 1 }
+            | Cache { hit = false; _ } ->
+              let prev = Option.value s.cache_stats ~default:{ hits = 0; misses = 0 } in
+              Some { prev with misses = prev.misses + 1 }
+            | _ -> s.cache_stats
+          in
+          let last_heap_words =
+            match event.kind with
+            | Gc { heap_words = Some _ as h; _ } -> h
+            | _ -> s.last_heap_words
+          in
+          let last_maxrss =
+            match event.kind with
+            | Build_start { maxrss = Some _ as r; _ }
+            | Build_finish { maxrss = Some _ as r; _ } -> r
+            | _ -> s.last_maxrss
+          in
+          let watcher_warning =
+            match event.kind with
+            | File_watcher (Warning w) -> Some w
+            | _ -> s.watcher_warning
+          in
+          let summary : Trace_summary.t =
+            { s with
+              total_events = s.total_events + 1
+            ; cache_stats
+            ; last_heap_words
+            ; last_maxrss
+            ; watcher_warning
+            }
+          in
+          event :: events, summary)
+    in
+    let events =
+      match List.truncate ~max_length:max_trace_events events with
+      | `Truncated events | `Not_truncated events -> events
+    in
+    Lwd.set t.trace_events events;
+    Lwd.set t.trace_summary summary
+;;
+
+let set_active_tab t tab = Lwd.set t.active_tab tab
+let next_tab t = Lwd.set t.active_tab (Tab.next (Lwd.peek t.active_tab))
+let set_now t now = Lwd.set t.now now
+let current_diagnostics t = Diagnostic_id_map.values t.diagnostics_map
+let current_job_count t = Job_id_map.cardinal t.jobs_map
+
+let is_in_progress t =
+  match Lwd.peek t.progress with
+  | Progress.In_progress _ -> true
+  | Waiting | Interrupted | Success | Failed -> false
+;;
+
+let format_timing_sections ~run ~duration ~action_duration =
+  let duration_s =
+    Option.map duration ~f:(fun d -> Printf.sprintf "[%.1fs]" (Float.max 0.0 d))
+  in
+  let parallelism_s =
+    match duration with
+    | Some d when d > 0.0 && action_duration > 0.0 ->
+      Some (Printf.sprintf "[%.1fx]" (action_duration /. d))
+    | _ -> None
+  in
+  let run_s = Option.map run ~f:(fun r -> Printf.sprintf "[#%d]" r) in
+  List.filter_opt [ duration_s; parallelism_s; run_s ]
+;;
+
+let progress_status
+      ~complete
+      ~remaining
+      ~failed
+      ~running_jobs
+      ~goals
+      ~run
+      ~started_at
+      ~action_duration
+      ~now
+  =
+  let total = complete + remaining in
+  let percent = if total = 0 then 0 else 100 * complete / total in
+  let failed_str = if failed = 0 then "" else Printf.sprintf " (failed: %d)" failed in
+  let goals_s = if goals > 1 then Some (Printf.sprintf "[%d goals]" goals) else None in
+  let duration = Option.map started_at ~f:(fun s -> Float.max 0.0 (now -. s)) in
+  let extras =
+    List.filter_opt [ goals_s ] @ format_timing_sections ~run ~duration ~action_duration
+  in
+  let suffix =
+    match extras with
+    | [] -> ""
+    | parts -> " " ^ String.concat ~sep:" " parts
+  in
+  Printf.sprintf
+    "Done: %d%% (%d/%d, %d left)%s (jobs: %d)%s"
+    percent
+    complete
+    total
+    remaining
+    failed_str
+    running_jobs
+    suffix
+;;
+
+let waiting_for_file_system_changes ~completed_suffix message =
+  match completed_suffix with
+  | "" -> Pp.seq message (Pp.verbatim ", waiting for filesystem changes...")
+  | suffix ->
+    Pp.seq message (Pp.verbatim (", waiting for filesystem changes... " ^ suffix))
+;;
+
+let had_errors count =
+  match count with
+  | 0 -> Pp.verbatim "Build failed"
+  | 1 -> Pp.verbatim "Had 1 error"
+  | n -> Pp.textf "Had %d errors" n
+;;
+
+let completed_suffix ~include_timing last_completed =
+  if not include_timing
+  then ""
+  else (
+    match last_completed with
+    | None -> ""
+    | Some { run; duration; action_duration } ->
+      format_timing_sections ~run ~duration ~action_duration |> String.concat ~sep:" ")
+;;
+
+let rpc_health_suffix ~include_timing health =
+  if not include_timing
+  then Pp.nop
+  else (
+    match (health : Rpc_health.t) with
+    | Unknown -> Pp.nop
+    | Healthy { latency } ->
+      let latency_ms =
+        max 0 (int_of_float ((Time.Span.to_secs latency *. 1000.0) +. 0.5))
+      in
+      let text = Printf.sprintf " [rpc: %dms]" latency_ms in
+      if latency_ms >= 500
+      then Pp.tag User_message.Style.Warning (Pp.verbatim text)
+      else Pp.verbatim text
+    | Unresponsive { pending } ->
+      let pending_secs = max 1 (int_of_float (Time.Span.to_secs pending +. 0.5)) in
+      Pp.tag
+        User_message.Style.Error
+        (Pp.verbatim (Printf.sprintf " [rpc: unresponsive (%ds)]" pending_secs)))
+;;
+
+let format_status_from
+      ~animate_waiting
+      ~include_timing
+      ~connection
+      ~progress
+      ~diagnostic_count
+      ~job_count
+      ~last_completed
+      ~rpc_health
+      ~now
+  =
+  match (connection : Connection.t) with
+  | Waiting i ->
+    let dots = if animate_waiting then String.make (i mod 4) '.' else "..." in
+    Pp.verbatim ("Waiting for RPC server" ^ dots)
+  | Disconnected ->
+    Pp.tag User_message.Style.Error (Pp.verbatim "Lost connection to server.")
+  | Connected ->
+    let base =
+      match (progress : Progress.t) with
+      | Waiting -> Pp.verbatim "Initializing..."
+      | In_progress
+          { complete
+          ; remaining
+          ; failed
+          ; running_jobs
+          ; goals
+          ; run
+          ; started_at
+          ; action_duration
+          } ->
+        let jobs = max running_jobs job_count in
+        Pp.verbatim
+          (progress_status
+             ~complete
+             ~remaining
+             ~failed
+             ~running_jobs:jobs
+             ~goals
+             ~run
+             ~started_at
+             ~action_duration
+             ~now)
+      | Interrupted -> Pp.verbatim "Restarting current build..."
+      | Success ->
+        let completed_suffix = completed_suffix ~include_timing last_completed in
+        Pp.tag User_message.Style.Success (Pp.verbatim "Success")
+        |> waiting_for_file_system_changes ~completed_suffix
+      | Failed ->
+        let completed_suffix = completed_suffix ~include_timing last_completed in
+        Pp.tag User_message.Style.Error (had_errors diagnostic_count)
+        |> waiting_for_file_system_changes ~completed_suffix
+    in
+    Pp.seq base (rpc_health_suffix ~include_timing rpc_health)
+;;
+
+let status_pp t =
+  let open Lwd_syntax in
+  let+ connection = Lwd.get t.connection
+  and+ progress = Lwd.get t.progress
+  and+ diagnostics = Lwd.get t.diagnostics
+  and+ jobs = Lwd.get t.jobs
+  and+ last_completed = Lwd.get t.last_completed
+  and+ rpc_health = Lwd.get t.rpc_health
+  and+ now = Lwd.get t.now in
+  format_status_from
+    ~animate_waiting:true
+    ~include_timing:true
+    ~connection
+    ~progress
+    ~diagnostic_count:(List.length diagnostics)
+    ~job_count:(List.length jobs)
+    ~last_completed
+    ~rpc_health
+    ~now
+;;
+
+let format_status_plain t =
+  format_status_from
+    ~animate_waiting:false
+    ~include_timing:false
+    ~connection:(Lwd.peek t.connection)
+    ~progress:(Lwd.peek t.progress)
+    ~diagnostic_count:(Diagnostic_id_map.cardinal t.diagnostics_map)
+    ~job_count:(Job_id_map.cardinal t.jobs_map)
+    ~last_completed:(Lwd.peek t.last_completed)
+    ~rpc_health:Rpc_health.Unknown
+    ~now:(Lwd.peek t.now)
+;;

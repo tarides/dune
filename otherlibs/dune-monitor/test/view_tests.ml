@@ -1,0 +1,698 @@
+open Stdune
+module Monitor_state = Dune_monitor.Monitor_state
+module View = Dune_monitor.View
+module Trace_event = Dune_monitor.Trace_event
+module Renderer = Nottui.Renderer
+module I = Notty.I
+module A = Notty.A
+
+let render_lines (width, height) image =
+  let image = I.zcat [ image; I.char A.empty ' ' width height ] in
+  List.init height ~f:(fun row ->
+    let buffer = Buffer.create width in
+    Notty.Render.to_buffer buffer Notty.Cap.dumb (0, row) (width, 1) image;
+    String.trim (Buffer.contents buffer))
+  |> List.filter ~f:(fun s -> not (String.is_empty s))
+;;
+
+let make_diag id msg : Dune_rpc.Private.Diagnostic.t =
+  { targets = []
+  ; id = Dune_rpc.Private.Diagnostic.Id.create id
+  ; message = Pp.verbatim msg
+  ; loc = None
+  ; severity = Some Error
+  ; promotion = []
+  ; directory = None
+  ; related = []
+  }
+;;
+
+let with_view ~size f =
+  let state = Monitor_state.create () in
+  let term_size = Lwd.var size in
+  let quit_called = ref false in
+  let doc =
+    View.document ~state ~term_size:(Lwd.get term_size) ~on_quit:(fun () ->
+      quit_called := true)
+  in
+  let root = Lwd.observe doc in
+  let renderer = Renderer.make () in
+  let sample () =
+    let rec stabilize () =
+      let tree = Lwd.quick_sample root in
+      Renderer.update renderer (Lwd.peek term_size) tree;
+      let img = Renderer.image renderer in
+      if Lwd.is_damaged root then stabilize () else img
+    in
+    render_lines (Lwd.peek term_size) (stabilize ())
+  in
+  Fun.protect
+    ~finally:(fun () -> Lwd.quick_release root)
+    (fun () -> f ~state ~renderer ~sample ~quit_called)
+;;
+
+let%expect_test "view renders status bar, tabs, diagnostics, jobs, trace, and quit" =
+  with_view ~size:(80, 12) (fun ~state ~renderer ~sample ~quit_called ->
+    Monitor_state.set_connection state Connected;
+    Monitor_state.set_progress
+      state
+      (In_progress
+         { complete = 3
+         ; remaining = 1
+         ; failed = 1
+         ; running_jobs = 1
+         ; goals = 1
+         ; run = Some 1
+         ; started_at = None
+         ; action_duration = 0.0
+         });
+    Monitor_state.set_now state 105.5;
+    Monitor_state.apply_jobs
+      state
+      [ Start
+          { id = Dune_rpc.Private.Job.Id.create 1
+          ; pid = 4242
+          ; description = Pp.verbatim "ocamlopt\n\x1b[31m-c foo.ml"
+          ; started_at = 100.0
+          }
+      ];
+    ignore (Monitor_state.apply_diagnostics state [ Add (make_diag 1 "Unbound value x") ]);
+    Monitor_state.set_trace_path
+      state
+      (Some (Path.External.of_string "/ws/_build/trace.csexp"));
+    let trace_ev =
+      Trace_event.of_sexp
+        (Csexp.List
+           [ Atom "cache"; Atom "hit"; Atom "100"; List [ Atom "head"; Atom "foo.cmi" ] ])
+      |> Option.value_exn
+    in
+    Monitor_state.add_trace_events state [ trace_ev ];
+    printfn "=== Diagnostics tab ===";
+    List.iter (sample ()) ~f:(printfn "%s");
+    ignore (Renderer.dispatch_key renderer (`Tab, []));
+    printfn "=== Jobs tab (via Tab) ===";
+    List.iter (sample ()) ~f:(printfn "%s");
+    ignore (Renderer.dispatch_key renderer (`Tab, []));
+    printfn "=== Trace tab (via Tab) ===";
+    List.iter (sample ()) ~f:(printfn "%s");
+    ignore (Renderer.dispatch_key renderer (`Tab, []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'q', []));
+    printfn "quit called: %b" !quit_called);
+  [%expect
+    {|
+    === Diagnostics tab ===
+    [?]――――――――――― Done: 75% (3/4, 1 left) (failed: 1) (jobs: 1) [#1] ――――――――――――――
+    [1] Diagnostics (1)   [2] Jobs (1)   [3] Trace (1)
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    [-][1/1]――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    Unbound value x
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    === Jobs tab (via Tab) ===
+    [?]――――――――――― Done: 75% (3/4, 1 left) (failed: 1) (jobs: 1) [#1] ――――――――――――――
+    [1] Diagnostics (1)   [2] Jobs (1)   [3] Trace (1)
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    PID      ELAPSED   COMMAND
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    4242     5.5s      ocamlopt  [31m-c foo.ml
+    === Trace tab (via Tab) ===
+    [?]――――――――――― Done: 75% (3/4, 1 left) (failed: 1) (jobs: 1) [#1] ――――――――――――――
+    [1] Diagnostics (1)   [2] Jobs (1)   [3] Trace (1)
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    Trace: /ws/_build/trace.csexp | Events: 1 | Cache: 1 hits / 0 misses
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    cache/hit hit foo.cmi
+    quit called: true
+    |}]
+;;
+
+let contains_sub s ~sub =
+  let slen = String.length s in
+  let sublen = String.length sub in
+  let rec loop i =
+    if i + sublen > slen
+    then false
+    else if String.equal (String.sub s ~pos:i ~len:sublen) sub
+    then true
+    else loop (i + 1)
+  in
+  loop 0
+;;
+
+let%expect_test "help overlay intercepts keys without leaking to background pane" =
+  with_view ~size:(80, 14) (fun ~state ~renderer ~sample ~quit_called ->
+    Monitor_state.set_connection state Connected;
+    ignore (Monitor_state.apply_diagnostics state [ Add (make_diag 1 "First error") ]);
+    ignore (sample ());
+    ignore (Renderer.dispatch_key renderer (`ASCII '?', []));
+    let help_lines = sample () in
+    printfn
+      "help visible: %b"
+      (List.exists help_lines ~f:(fun s -> contains_sub s ~sub:"Press 'q'"));
+    (* Pressing 'm' while help is open must dismiss help, NOT collapse diagnostics *)
+    ignore (Renderer.dispatch_key renderer (`ASCII 'm', []));
+    let after_m = sample () in
+    printfn
+      "help dismissed: %b"
+      (not (List.exists after_m ~f:(fun s -> contains_sub s ~sub:"Press 'q'")));
+    printfn
+      "diagnostic still expanded: %b"
+      (List.exists after_m ~f:(fun s -> contains_sub s ~sub:"First error"));
+    printfn "quit called: %b" !quit_called);
+  [%expect
+    {|
+    help visible: true
+    help dismissed: true
+    diagnostic still expanded: true
+    quit called: false |}]
+;;
+
+let%expect_test "diagnostic collapse state follows diagnostic id across add and remove" =
+  with_view ~size:(80, 14) (fun ~state ~renderer ~sample ~quit_called:_ ->
+    Monitor_state.set_connection state Connected;
+    let d1 = make_diag 1 "Error one" in
+    let d2 = make_diag 2 "Error two" in
+    let d3 = make_diag 3 "Error three" in
+    ignore (Monitor_state.apply_diagnostics state [ Add d2; Add d3 ]);
+    ignore (sample ());
+    (* Click [-] on d2 at row 3, col 1 (row 0 = status, 1 = tabs, 2 = rule, 3 = d2 header) *)
+    ignore (Renderer.dispatch_mouse renderer (`Press `Left, (1, 3), []));
+    let lines1 = sample () in
+    printfn
+      "before add d1: d2 collapsed=%b d3 visible=%b"
+      (not (List.exists lines1 ~f:(fun s -> String.equal s "Error two")))
+      (List.exists lines1 ~f:(fun s -> String.equal s "Error three"));
+    (* Add d1 (id 1 < id 2), shifting d2 from index 0 to index 1 *)
+    ignore (Monitor_state.apply_diagnostics state [ Add d1 ]);
+    let lines2 = sample () in
+    printfn
+      "after add d1: d1 visible=%b d2 collapsed=%b d3 visible=%b"
+      (List.exists lines2 ~f:(fun s -> String.equal s "Error one"))
+      (not (List.exists lines2 ~f:(fun s -> String.equal s "Error two")))
+      (List.exists lines2 ~f:(fun s -> String.equal s "Error three"));
+    (* Remove d1, shifting d2 back to index 0 *)
+    ignore (Monitor_state.apply_diagnostics state [ Remove d1 ]);
+    let lines3 = sample () in
+    printfn
+      "after remove d1: d2 collapsed=%b d3 visible=%b"
+      (not (List.exists lines3 ~f:(fun s -> String.equal s "Error two")))
+      (List.exists lines3 ~f:(fun s -> String.equal s "Error three")));
+  [%expect
+    {|
+    before add d1: d2 collapsed=true d3 visible=true
+    after add d1: d1 visible=true d2 collapsed=true d3 visible=true
+    after remove d1: d2 collapsed=true d3 visible=true |}]
+;;
+
+let%expect_test "empty panes, tab hotkeys, synopsis truncation, and tiny sizes" =
+  with_view ~size:(40, 10) (fun ~state ~renderer ~sample ~quit_called:_ ->
+    Monitor_state.set_connection state Connected;
+    let show_nonempty label =
+      let lines = sample () in
+      printfn "%s: %s" label (String.concat ~sep:" | " lines)
+    in
+    show_nonempty "empty diag";
+    ignore (Renderer.dispatch_key renderer (`ASCII '2', []));
+    show_nonempty "empty jobs";
+    ignore (Renderer.dispatch_key renderer (`ASCII '3', []));
+    show_nonempty "empty trace";
+    ignore (Renderer.dispatch_key renderer (`ASCII '1', []));
+    ignore
+      (Monitor_state.apply_diagnostics
+         state
+         [ Add (make_diag 1 "a-very-long-diagnostic-headline-that-should-truncate") ]);
+    ignore (sample ());
+    ignore (Renderer.dispatch_key renderer (`ASCII 'm', []));
+    let collapsed = sample () in
+    printfn
+      "collapsed has ellipsis: %b"
+      (List.exists collapsed ~f:(fun s -> contains_sub s ~sub:"...")));
+  List.iter
+    [ 0, 0; 1, 1; 10, 5 ]
+    ~f:(fun size ->
+      with_view ~size (fun ~state ~renderer:_ ~sample ~quit_called:_ ->
+        Monitor_state.set_connection state Connected;
+        ignore (Monitor_state.apply_diagnostics state [ Add (make_diag 1 "tiny") ]);
+        ignore (sample ())));
+  printfn "tiny sizes rendered cleanly: true";
+  [%expect
+    {|
+    empty diag: [?]―――――――― Initializing... ―――――――――――― | [1] Diagnostics (0)   [2] Jobs (0)   [3 | ―――――――――――――――――――――――――――――――――――――――― | No diagnostics.
+    empty jobs: [?]―――――――― Initializing... ―――――――――――― | [1] Diagnostics (0)   [2] Jobs (0)   [3 | ―――――――――――――――――――――――――――――――――――――――― | No running jobs.
+    empty trace: [?]―――――――― Initializing... ―――――――――――― | [1] Diagnostics (0)   [2] Jobs (0)   [3 | ―――――――――――――――――――――――――――――――――――――――― | Trace: <none> | Events: 0 | Cache: n/a ( | ―――――――――――――――――――――――――――――――――――――――― | Waiting for trace events...
+    collapsed has ellipsis: true
+    tiny sizes rendered cleanly: true |}]
+;;
+
+let%expect_test "state-machine fuzz over Monitor_state, View, input, and resizes" =
+  let rng = ref 0x1234567 in
+  let next_int bound =
+    rng := ((!rng * 1103515245) + 12345) land 0x3fffffff;
+    !rng mod bound
+  in
+  let state = Monitor_state.create () in
+  let term_size = Lwd.var (80, 24) in
+  let quit_called = ref false in
+  let doc =
+    View.document ~state ~term_size:(Lwd.get term_size) ~on_quit:(fun () ->
+      quit_called := true)
+  in
+  let root = Lwd.observe doc in
+  let trace_root = Lwd.observe (Monitor_state.trace_events state) in
+  let renderer = Renderer.make () in
+  let max_iters = ref 0 in
+  let max_retained = ref 0 in
+  let stabilize () =
+    let rec loop n =
+      let tree = Lwd.quick_sample root in
+      Renderer.update renderer (Lwd.peek term_size) tree;
+      ignore (Renderer.image renderer : I.t);
+      if Lwd.is_damaged root
+      then if n >= 10 then failwith "stabilize did not converge" else loop (n + 1)
+      else n
+    in
+    let iters = loop 1 in
+    if iters > !max_iters then max_iters := iters;
+    let retained = List.length (Lwd.quick_sample trace_root) in
+    if retained > !max_retained then max_retained := retained
+  in
+  let keys =
+    [| `ASCII '1'
+     ; `ASCII '2'
+     ; `ASCII '3'
+     ; `Tab
+     ; `ASCII 'm'
+     ; `ASCII 'j'
+     ; `ASCII 'k'
+     ; `ASCII 'h'
+     ; `ASCII 'l'
+     ; `ASCII '?'
+     ; `Arrow `Down
+     ; `Arrow `Up
+     ; `Page `Down
+     ; `Page `Up
+     ; `Home
+     ; `End
+     ; `ASCII 'g'
+     ; `ASCII 'G'
+    |]
+  in
+  let sample_trace i =
+    Trace_event.of_sexp
+      (Csexp.List
+         [ Atom "cache"
+         ; Atom (if i mod 2 = 0 then "hit" else "miss")
+         ; Atom (Int.to_string i)
+         ; List [ Atom "head"; Atom (Printf.sprintf "f%d.cmi" i) ]
+         ])
+    |> Option.value_exn
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      Lwd.quick_release root;
+      Lwd.quick_release trace_root)
+    (fun () ->
+       for step = 1 to 500 do
+         (match next_int 11 with
+          | 0 ->
+            let id = 1 + next_int 6 in
+            ignore
+              (Monitor_state.apply_diagnostics
+                 state
+                 [ Add (make_diag id (Printf.sprintf "err %d\nline2" step)) ])
+          | 1 ->
+            let id = 1 + next_int 6 in
+            ignore (Monitor_state.apply_diagnostics state [ Remove (make_diag id "") ])
+          | 2 ->
+            let id = 1 + next_int 5 in
+            Monitor_state.apply_jobs
+              state
+              [ Start
+                  { id = Dune_rpc.Private.Job.Id.create id
+                  ; pid = 1000 + id
+                  ; description = Pp.verbatim (Printf.sprintf "cmd %d" step)
+                  ; started_at = float_of_int step
+                  }
+              ]
+          | 3 ->
+            let id = 1 + next_int 5 in
+            Monitor_state.apply_jobs state [ Stop (Dune_rpc.Private.Job.Id.create id) ]
+          | 4 ->
+            Monitor_state.set_connection
+              state
+              (match next_int 3 with
+               | 0 -> Waiting step
+               | 1 -> Connected
+               | _ -> Disconnected)
+          | 5 ->
+            Monitor_state.set_progress
+              state
+              (match next_int 5 with
+               | 0 -> Waiting
+               | 1 ->
+                 In_progress
+                   { complete = next_int 50
+                   ; remaining = next_int 50
+                   ; failed = next_int 5
+                   ; running_jobs = next_int 8
+                   ; goals = 1
+                   ; run = Some step
+                   ; started_at = None
+                   ; action_duration = 0.0
+                   }
+               | 2 -> Interrupted
+               | 3 -> Success
+               | _ -> Failed)
+          | 6 ->
+            let count = 1 + next_int 15 in
+            Monitor_state.add_trace_events
+              state
+              (List.init count ~f:(fun i -> sample_trace (step + i)))
+          | 7 ->
+            let k = keys.(next_int (Array.length keys)) in
+            ignore (Renderer.dispatch_key renderer (k, []))
+          | 8 ->
+            let w, h = Lwd.peek term_size in
+            let x = if w = 0 then 0 else next_int w in
+            let y = if h = 0 then 0 else next_int h in
+            ignore (Renderer.dispatch_mouse renderer (`Press `Left, (x, y), []));
+            ignore (Renderer.dispatch_mouse renderer (`Release, (x, y), []))
+          | 9 ->
+            let w = next_int 120 in
+            let h = next_int 40 in
+            Lwd.set term_size (w, h)
+          | _ ->
+            if next_int 2 = 0
+            then Monitor_state.clear_rpc_state state
+            else Monitor_state.reset_trace state);
+         Monitor_state.set_now state (float_of_int (step + 5));
+         stabilize ()
+       done);
+  printfn
+    "converged<=5: %b bounded<=500: %b quit=%b"
+    (!max_iters <= 5)
+    (!max_retained <= 500)
+    !quit_called;
+  [%expect {| converged<=5: true bounded<=500: true quit=false |}]
+;;
+
+let%expect_test "removing a diagnostic prunes its collapse override" =
+  with_view ~size:(80, 14) (fun ~state ~renderer ~sample ~quit_called:_ ->
+    Monitor_state.set_connection state Connected;
+    let d1 = make_diag 1 "Old error" in
+    ignore (Monitor_state.apply_diagnostics state [ Add d1 ]);
+    ignore (sample ());
+    ignore (Renderer.dispatch_mouse renderer (`Press `Left, (1, 3), []));
+    let collapsed = sample () in
+    printfn
+      "collapsed old error: %b"
+      (not (List.exists collapsed ~f:(fun s -> String.equal s "Old error")));
+    ignore (Monitor_state.apply_diagnostics state [ Remove d1 ]);
+    ignore (sample ());
+    let d1_new = make_diag 1 "New error after reconnect" in
+    ignore (Monitor_state.apply_diagnostics state [ Add d1_new ]);
+    let reopened = sample () in
+    printfn
+      "new error visible: %b"
+      (List.exists reopened ~f:(fun s -> String.equal s "New error after reconnect")));
+  [%expect
+    {|
+    collapsed old error: true
+    new error visible: true |}]
+;;
+
+let%expect_test "diagnostics show related messages, badges, warning filter, and cursor" =
+  with_view ~size:(80, 18) (fun ~state ~renderer ~sample ~quit_called:_ ->
+    Monitor_state.set_connection state Connected;
+    let pos = { Lexing.pos_fname = "foo.ml"; pos_lnum = 1; pos_bol = 0; pos_cnum = 0 } in
+    let loc : Lexbuf.Loc.t = { start = pos; stop = pos } in
+    let err : Dune_rpc.Private.Diagnostic.t =
+      { (make_diag 1 "Type error") with
+        promotion = [ { in_build = "_build/default/foo.ml"; in_source = "foo.ml" } ]
+      ; related = [ { message = Pp.verbatim "Defined here"; loc } ]
+      }
+    in
+    let warn : Dune_rpc.Private.Diagnostic.t =
+      { (make_diag 2 "Unused var") with severity = Some Warning }
+    in
+    ignore (Monitor_state.apply_diagnostics state [ Add err; Add warn ]);
+    printfn "=== initial ===";
+    List.iter (sample ()) ~f:(printfn "%s");
+    ignore (Renderer.dispatch_key renderer (`ASCII 'n', []));
+    ignore (Renderer.dispatch_key renderer (`Enter, []));
+    let after_toggle = sample () in
+    printfn
+      "selected err collapsed: %b"
+      (List.exists after_toggle ~f:(fun s -> contains_sub s ~sub:">[+][1/2]")
+       && not (List.exists after_toggle ~f:(fun s -> contains_sub s ~sub:"Defined here"))
+      );
+    ignore (Renderer.dispatch_key renderer (`ASCII 'w', []));
+    let after_w = sample () in
+    printfn
+      "warning hidden after w: %b"
+      (not (List.exists after_w ~f:(fun s -> contains_sub s ~sub:"Unused var")));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'w', []));
+    let after_w2 = sample () in
+    printfn
+      "warning restored after w: %b"
+      (List.exists after_w2 ~f:(fun s -> contains_sub s ~sub:"Unused var")));
+  [%expect
+    {|
+    === initial ===
+    [?]―――――――――――――――――――――――――――― Initializing... ――――――――――――――――――――――――――――――――
+    [1] Diagnostics (1 err, 1 warn)   [2] Jobs (0)   [3] Trace (0)
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    [-][1/2][PROMOTABLE]――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    Type error
+    File "foo.ml", line 1, characters 0-0:
+    Defined here
+    [-][2/2][WARN]――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    Unused var
+    ――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+    selected err collapsed: true
+    warning hidden after w: true
+    warning restored after w: true |}]
+;;
+
+let%expect_test "action keys enqueue RPC commands and shutdown requires confirmation" =
+  with_view ~size:(80, 14) (fun ~state ~renderer ~sample ~quit_called:_ ->
+    Monitor_state.set_connection state Connected;
+    let err : Dune_rpc.Private.Diagnostic.t =
+      { (make_diag 1 "Diff") with
+        promotion = [ { in_build = "_build/default/a.ml"; in_source = "a.ml" } ]
+      }
+    in
+    ignore (Monitor_state.apply_diagnostics state [ Add err ]);
+    ignore (sample ());
+    ignore (Renderer.dispatch_key renderer (`ASCII 'n', []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'p', []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'P', []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'f', []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 't', []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'r', []));
+    (* First X asks for confirmation; pressing z cancels it *)
+    ignore (Renderer.dispatch_key renderer (`ASCII 'X', []));
+    let prompt_lines = sample () in
+    printfn
+      "shutdown prompt visible: %b"
+      (List.exists prompt_lines ~f:(fun s -> contains_sub s ~sub:"Press 'X' again"));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'z', []));
+    let cancel_lines = sample () in
+    printfn
+      "shutdown cancelled: %b"
+      (List.exists cancel_lines ~f:(fun s -> contains_sub s ~sub:"Shutdown cancelled."));
+    (* Double X enqueues Shutdown *)
+    ignore (Renderer.dispatch_key renderer (`ASCII 'X', []));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'X', []));
+    ignore (Renderer.dispatch_key renderer (`Escape, []));
+    let after_esc = sample () in
+    printfn
+      "toast cleared by Esc: %b"
+      (not (List.exists after_esc ~f:(fun s -> contains_sub s ~sub:"Press 'X' again")));
+    let show_action = function
+      | Monitor_state.Action.Promote_files fs -> "promote:" ^ String.concat ~sep:"," fs
+      | Promote_all -> "promote_all"
+      | Format -> "format"
+      | Runtest -> "runtest"
+      | Flush_file_watcher -> "flush"
+      | Shutdown -> "shutdown"
+    in
+    Lwt_main.run
+      (let open Lwt.Syntax in
+       let rec drain n acc =
+         if n = 0
+         then Lwt.return (List.rev acc)
+         else
+           let* a = Monitor_state.next_action state in
+           drain (n - 1) (Option.value_exn a :: acc)
+       in
+       let+ actions = drain 6 [] in
+       printfn "actions: %s" (List.map actions ~f:show_action |> String.concat ~sep:", ")));
+  [%expect
+    {|
+    shutdown prompt visible: true
+    shutdown cancelled: true
+    toast cleared by Esc: true
+    actions: promote:a.ml, promote_all, format, runtest, flush, shutdown |}]
+;;
+
+let%expect_test "interactive substring filter works in Diagnostics and Trace" =
+  with_view ~size:(80, 18) (fun ~state ~renderer ~sample ~quit_called ->
+    Monitor_state.set_connection state Connected;
+    let d1 = make_diag 1 "Type mismatch in alpha" in
+    let d2 = make_diag 2 "Unbound value qux" in
+    ignore (Monitor_state.apply_diagnostics state [ Add d1; Add d2 ]);
+    ignore (sample ());
+    (* Enter filter mode and type 'q','u','x' — must not quit! *)
+    let send_keys keys =
+      List.iter keys ~f:(fun k -> ignore (Renderer.dispatch_key renderer k))
+    in
+    send_keys [ `ASCII '/', []; `ASCII 'q', []; `ASCII 'u', []; `ASCII 'x', [] ];
+    let lines1 = sample () in
+    printfn
+      "diag filter 'qux': quit=%b has_d1=%b has_d2=%b has_bar=%b"
+      !quit_called
+      (List.exists lines1 ~f:(fun s -> contains_sub s ~sub:"Type mismatch"))
+      (List.exists lines1 ~f:(fun s -> contains_sub s ~sub:"Unbound value qux"))
+      (List.exists lines1 ~f:(fun s -> contains_sub s ~sub:"Filter: qux_"));
+    (* Confirm with Enter, then clear with Ctrl-U after re-opening and test case-insensitive *)
+    send_keys [ `Enter, [] ];
+    let lines_applied = sample () in
+    printfn
+      "diag applied bar: %b"
+      (List.exists lines_applied ~f:(fun s ->
+         contains_sub s ~sub:"Filter: qux  ('/' edit, Esc clear)"));
+    send_keys
+      [ `ASCII '/', []
+      ; `ASCII 'u', [ `Ctrl ]
+      ; `ASCII 'M', []
+      ; `ASCII 'I', []
+      ; `ASCII 'S', []
+      ; `ASCII 'x', []
+      ; `Backspace, []
+      ; `Enter, []
+      ];
+    let lines2 = sample () in
+    printfn
+      "diag filter 'MIS': has_d1=%b has_d2=%b"
+      (List.exists lines2 ~f:(fun s -> contains_sub s ~sub:"Type mismatch"))
+      (List.exists lines2 ~f:(fun s -> contains_sub s ~sub:"Unbound value qux"));
+    (* Escape clears active filter *)
+    send_keys [ `Escape, [] ];
+    let lines3 = sample () in
+    printfn
+      "diag after Esc: has_d1=%b has_d2=%b has_bar=%b"
+      (List.exists lines3 ~f:(fun s -> contains_sub s ~sub:"Type mismatch"))
+      (List.exists lines3 ~f:(fun s -> contains_sub s ~sub:"Unbound value qux"))
+      (List.exists lines3 ~f:(fun s -> contains_sub s ~sub:"Filter:"));
+    (* Switch to Trace tab and filter events *)
+    let mk_ev name =
+      Trace_event.of_sexp
+        (Csexp.List
+           [ Atom "cache"; Atom "hit"; Atom "10"; List [ Atom "head"; Atom name ] ])
+      |> Option.value_exn
+    in
+    Monitor_state.add_trace_events state [ mk_ev "foo.cmi"; mk_ev "bar.cmi" ];
+    send_keys [ `ASCII '3', [] ];
+    ignore (sample ());
+    send_keys
+      [ `ASCII '/', []; `ASCII 'B', []; `ASCII 'A', []; `ASCII 'R', []; `Enter, [] ];
+    let tlines1 = sample () in
+    printfn
+      "trace filter 'BAR': has_foo=%b has_bar=%b"
+      (List.exists tlines1 ~f:(fun s -> contains_sub s ~sub:"foo.cmi"))
+      (List.exists tlines1 ~f:(fun s -> contains_sub s ~sub:"bar.cmi"));
+    send_keys [ `Escape, [] ];
+    let tlines2 = sample () in
+    printfn
+      "trace after Esc: has_foo=%b has_bar=%b"
+      (List.exists tlines2 ~f:(fun s -> contains_sub s ~sub:"foo.cmi"))
+      (List.exists tlines2 ~f:(fun s -> contains_sub s ~sub:"bar.cmi")));
+  [%expect
+    {|
+    diag filter 'qux': quit=false has_d1=false has_d2=true has_bar=true
+    diag applied bar: true
+    diag filter 'MIS': has_d1=true has_d2=false
+    diag after Esc: has_d1=true has_d2=true has_bar=false
+    trace filter 'BAR': has_foo=false has_bar=true
+    trace after Esc: has_foo=true has_bar=true |}]
+;;
+
+let%expect_test
+    "trace tab shows n/a cache, file_watcher warning, pause, and category filter"
+  =
+  with_view ~size:(100, 14) (fun ~state ~renderer ~sample ~quit_called:_ ->
+    Monitor_state.set_connection state Connected;
+    Monitor_state.set_active_tab state Trace;
+    let ev_build =
+      Trace_event.of_sexp
+        (Csexp.List
+           [ Atom "build"
+           ; Atom "build-start"
+           ; Atom "100"
+           ; List [ Atom "run_id"; Atom "1" ]
+           ])
+      |> Option.value_exn
+    in
+    let ev_proc =
+      Trace_event.of_sexp
+        (Csexp.List
+           [ Atom "process"
+           ; Atom "start"
+           ; Atom "200"
+           ; List [ Atom "prog"; Atom "ocamlc" ]
+           ])
+      |> Option.value_exn
+    in
+    let ev_warn =
+      Trace_event.of_sexp
+        (Csexp.List [ Atom "file_watcher"; Atom "queue_overflow"; Atom "300" ])
+      |> Option.value_exn
+    in
+    Monitor_state.add_trace_events state [ ev_build; ev_proc ];
+    let lines = sample () in
+    printfn
+      "cache n/a shown: %b"
+      (List.exists lines ~f:(fun s ->
+         contains_sub s ~sub:"Cache: n/a (DUNE_TRACE=+cache)"));
+    ignore (Renderer.dispatch_key renderer (`ASCII ' ', []));
+    Monitor_state.add_trace_events state [ ev_warn ];
+    let paused_lines = sample () in
+    printfn
+      "paused header +1: %b"
+      (List.exists paused_lines ~f:(fun s -> contains_sub s ~sub:"[PAUSED +1]"));
+    printfn
+      "warning banner shown: %b"
+      (List.exists paused_lines ~f:(fun s -> contains_sub s ~sub:"File watcher warning"));
+    printfn
+      "new event hidden while paused: %b"
+      (not
+         (List.exists paused_lines ~f:(fun s ->
+            contains_sub s ~sub:"WARNING: queue_overflow")));
+    ignore (Renderer.dispatch_key renderer (`ASCII ' ', []));
+    let resumed_lines = sample () in
+    printfn
+      "new event visible after unpause: %b"
+      (List.exists resumed_lines ~f:(fun s ->
+         contains_sub s ~sub:"WARNING: queue_overflow"));
+    ignore (Renderer.dispatch_key renderer (`ASCII 'c', []));
+    let filtered = sample () in
+    printfn
+      "filter build header: %b"
+      (List.exists filtered ~f:(fun s -> contains_sub s ~sub:"Filter: build"));
+    printfn
+      "build event kept: %b"
+      (List.exists filtered ~f:(fun s -> contains_sub s ~sub:"build/build-start"));
+    printfn
+      "process event filtered out: %b"
+      (not (List.exists filtered ~f:(fun s -> contains_sub s ~sub:"process/start"))));
+  [%expect
+    {|
+    cache n/a shown: true
+    paused header +1: true
+    warning banner shown: true
+    new event hidden while paused: true
+    new event visible after unpause: true
+    filter build header: true
+    build event kept: true
+    process event filtered out: true |}]
+;;
