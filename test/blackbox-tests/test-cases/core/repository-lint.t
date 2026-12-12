@@ -122,14 +122,46 @@ test-cases is the directory of an external project's tests (a shard).
   utop
   wasmoo
 
-Every cram test is part of either @runtest-core or a shard, as listed in the
-root dune-file.
+Every directory in otherlibs belongs to exactly one test shard, even if it
+has no cram tests. Expand the otherlibs-core-tests alias from otherlibs/dune when
+reading the root shard definitions.
 
   $ aliases=$TMPDIR/aliases
-  $ awk '/^ \(name /{ core = $2 == "runtest-core)" }
-  >      /\(alias_rec /{ sub(/.*\(alias_rec /, ""); sub(/\/runtest.*/, "")
-  >                      print (core ? "core" : "shard"), $0 }' \
-  >   dune-file > "$aliases"
+  $ awk 'FNR == NR {
+  >        if ($1 == "(subdir" && $3 == "(include" && $4 == "../otherlibs-core-tests.inc))")
+  >          dirs[++n] = $2
+  >        next
+  >      }
+  >      /^ \(name / { shard = ($2 == "runtest-core)" ? "core" : "shard") }
+  >      /\(alias_rec otherlibs\/otherlibs-core-tests\)/ {
+  >        for (i = 1; i <= n; i++) print shard, "otherlibs/" dirs[i]
+  >      }
+  >      /\(alias_rec .*\/runtest\)/ {
+  >        sub(/.*\(alias_rec /, ""); sub(/\/runtest.*/, ""); print shard, $0
+  >      }' RS='' otherlibs/dune RS='\n' dune-file > "$aliases"
+  $ printf '%s\n' otherlibs/*/ | sed 's,/$,,' | LC_ALL=C sort > "$TMPDIR/dirs"
+  $ awk '$2 ~ /^otherlibs\/[^/]+$/ { print $2 }' "$aliases" | LC_ALL=C sort \
+  >   | diff -u "$TMPDIR/dirs" -
+
+Ordinary root @runtest-<shard> aliases and the direct keys of
+nix/test-deps.nix's shards must match in both directions. core, rocq and
+rocq-native have bespoke shells; oxcaml uses the ox shell instead. Read the
+keys using the file's indentation, without needing Nix to run this lint.
+Keep duplicates visible rather than silently deduplicating either list.
+
+  $ awk '/^ \(name runtest-/ {
+  >        sub(/^runtest-/, "", $2); sub(/\).*/, "", $2)
+  >        if ($2 !~ /^(core|rocq|rocq-native|oxcaml)$/) print $2
+  >      }' dune-file | LC_ALL=C sort > "$TMPDIR/runtest-shards"
+  $ awk '/^  shards = /,/^  };$/ {
+  >        if ($0 ~ /^    [a-zA-Z0-9_-]+ =/) print $1
+  >      }' nix/test-deps.nix | LC_ALL=C sort > "$TMPDIR/nix-shards"
+  $ uniq -d "$TMPDIR/runtest-shards"
+  $ uniq -d "$TMPDIR/nix-shards"
+  $ diff -u "$TMPDIR/runtest-shards" "$TMPDIR/nix-shards"
+
+Every cram test is part of either @runtest-core or a shard.
+
   $ find . -name '.cram.*' -prune -o -name '*.t' -print -prune \
   >   | sed 's,^\./,,' | while read -r t; do
   >   in=$(awk -v t="$t" 'index(t, $2 "/") == 1 { print $1 }' "$aliases" \

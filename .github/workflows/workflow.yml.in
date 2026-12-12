@@ -1,7 +1,7 @@
 # This template generates two workflows (see ci/update_version.ml):
-# workflow.yml runs on pull requests and the merge queue, and workflow-main.yml
-# runs on main. Lines starting with %%PR%% or %%MAIN%%, and blocks between
-# %%BEGIN PR%% or %%BEGIN MAIN%% and %%END%%, only appear in that variant.
+# workflow.yml runs on pull requests; workflow-main.yml runs on main.
+# Lines starting with %%PR%% or %%MAIN%%, and blocks between %%BEGIN PR%%
+# or %%BEGIN MAIN%% and %%END%%, only appear in that variant.
 #
 # Pull requests run with read-only permissions and only restore caches. The
 # cache service enforces `cache-mode: read` for every action, including
@@ -16,7 +16,6 @@
 on:
 %%PR%%  pull_request:
 %%PR%%    types: [opened, synchronize, reopened, edited]
-%%PR%%  merge_group:
 %%MAIN%%  push:
 %%MAIN%%    branches:
 %%MAIN%%      - main
@@ -53,7 +52,63 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: nixbuild/nix-quick-install-action@v35
-      - run: nix develop -i -s CI true -c make test-core
+      - name: Set up the core Dune cache
+        id: dune-cache
+        env:
+          PREFIX: dune-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'nix/**', '.ocamlformat') }}-
+          REVISION: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          db=$(realpath -m "$GITHUB_WORKSPACE/../dune-core-cache/db")
+          mkdir -p "$db" "$HOME/.cache/dune" "$HOME/.config/dune" _build
+          ln -sT "$db" "$HOME/.cache/dune/db"
+          probe=$(mktemp "$db/probe.XXXXXX")
+          ln "$probe" _build/.cache-hardlink-probe
+          rm "$probe" _build/.cache-hardlink-probe
+          # User config is ignored inside Dune tests. Do not export cache
+          # settings or relocate _build: cram tests must keep their defaults.
+          printf '%s\n' '(lang dune 3.0)' '(cache enabled)' \
+            '(cache-storage-mode hardlink)' > "$HOME/.config/dune/config"
+          {
+            echo "db=$db"
+            echo "key=$PREFIX$REVISION"
+            echo "prefix=$PREFIX"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: restore
+        continue-on-error: true
+        with:
+          path: ${{ steps.dune-cache.outputs.db }}
+          key: ${{ steps.dune-cache.outputs.key }}
+          restore-keys: ${{ steps.dune-cache.outputs.prefix }}
+      - run: nix develop -i -k HOME -s CI true .#core -c make test-core
+%%BEGIN MAIN%%
+      - name: Trim the core Dune cache
+        id: trim
+        if: >-
+          github.repository == 'ocaml/dune'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.restore.outputs.cache-hit != 'true'
+        run: |
+          nix develop -i -k HOME -k GITHUB_OUTPUT .#core -c bash -euo pipefail <<'EOF'
+          ./dune.exe cache trim --size=0B
+          db=$(realpath "$HOME/.cache/dune/db")
+          size=$(du -sm "$db" | cut -f1)
+          echo "Core Dune cache: $size MiB before compression."
+          if [ "$size" -gt 2500 ]; then
+            echo '::warning::Core Dune cache exceeds 2500 MiB; skipping save.'
+          elif [ -z "$(find "$db/files" -type f -links +1 -print -quit)" ]; then
+            echo '::warning::No linked Dune artifacts survived trimming; skipping save.'
+          else
+            echo 'save=true' >> "$GITHUB_OUTPUT"
+          fi
+          EOF
+      - uses: actions/cache/save@v6
+        if: steps.trim.outputs.save == 'true'
+        with:
+          path: ${{ steps.dune-cache.outputs.db }}
+          key: ${{ steps.dune-cache.outputs.key }}
+%%END%%
       - uses: ./.github/actions/upload-trace
         if: ${{ !cancelled() }}
 
@@ -64,12 +119,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Bootstrap with OCaml trunk (Nix)
-            run: nix build .#dune-trunk
           - name: Format
             run: nix develop .#fmt -c make fmt-preview
           - name: Documentation
             run: LC_ALL=C nix develop .#doc -c make doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix-shell
+      - run: ${{ matrix.run }}
+      - uses: ./.github/actions/upload-trace
+        if: ${{ !cancelled() }}
+
+  nix-build-check:
+    name: ${{ matrix.name }}
+%%PR%%    needs: nix-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Bootstrap with OCaml trunk (Nix)
+            run: nix build .#dune-trunk
           # Please keep the OCaml version of the .#bootstrap-check shell in
           # sync with the lower bound in opam/dune.opam.template and
           # boot/bootstrap.ml
@@ -191,26 +261,28 @@ jobs:
             shell: rocq-native
             run: nix develop .#rocq-native -c make test-rocq-native
           - name: Wasm_of_ocaml Tests
-            run: nix develop -i -c make test-wasm
+            run: nix develop -i -s CI true .#wasm -c make test-wasm
           - name: OxCaml Tests (Nix)
             shell: ox
             run: nix develop -i .#ox -c make test-ox
           - name: Melange Tests
-            run: nix develop -i -s CI true -c make test-melange
+            run: nix develop -i -s CI true .#melange -c make test-melange
           - name: Js_of_ocaml Tests
-            run: nix develop -i -s CI true -c make test-js
+            run: nix develop -i -s CI true .#js -c make test-js
           - name: odoc Tests
-            run: nix develop -i -s CI true -c make test-odoc
+            run: nix develop -i -s CI true .#odoc -c make test-odoc
           - name: Menhir Tests
-            run: nix develop -i -s CI true -c make test-menhir
+            run: nix develop -i -s CI true .#menhir -c make test-menhir
           - name: ctypes Tests
-            run: nix develop -i -s CI true -c make test-ctypes
+            run: nix develop -i -s CI true .#ctypes -c make test-ctypes
           - name: utop Tests
-            run: nix develop -i -s CI true -c make test-utop
+            run: nix develop -i -s CI true .#utop -c make test-utop
           - name: MDX Tests
-            run: nix develop -i -s CI true -c make test-mdx
+            run: nix develop -i -s CI true .#mdx -c make test-mdx
+          - name: dune-monitor Tests
+            run: nix develop -i -s CI true .#dune-monitor -c make test-dune-monitor
           - name: cinaps Tests
-            run: nix develop -i -s CI true -c make test-cinaps
+            run: nix develop -i -s CI true .#cinaps -c make test-cinaps
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -334,7 +406,9 @@ jobs:
   # nor accessed since the first attempt of this run started and was last
   # accessed more than GRACE_SECONDS ago. The grace period protects entries
   # that other workflows on main use (e.g. bench.yml); superseded Nix entries
-  # are removed earlier by the "Make room" steps of nix-cache.
+  # are removed earlier by the "Make room" steps of nix-cache. Core Dune
+  # cache snapshots instead keep the two newest main entries, regardless of
+  # access time, limiting archive accumulation while retaining a fallback.
   # A job that fails before restoring (e.g. a flaky apt mirror) does not touch
   # its entry this run; the grace period still protects it if it was used in
   # the last GRACE_SECONDS. After a long idle period or repeated early failures
@@ -346,6 +420,7 @@ jobs:
     needs:
       - nix-test
       - nix-check
+      - nix-build-check
       - diff-on-checkout
       - build
       - nix-shard

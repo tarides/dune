@@ -6,25 +6,23 @@ let kind_tag (ev : Trace_event.t) =
   match ev.kind with
   | Process_start _ -> "process_start"
   | Process_finish _ -> "process_finish"
+  | Sandbox _ -> "sandbox"
   | Build_start _ -> "build_start"
   | Build_restart _ -> "build_restart"
   | Build_finish _ -> "build_finish"
-  | File_watcher _ -> "file_watcher"
+  | File_watcher_warning _ | File_watcher_event _ -> "file_watcher"
   | Promote _ -> "promote"
   | Log _ -> "log"
-  | Cache _ -> "cache"
+  | Cache_hit _ | Cache_miss _ -> "cache"
   | Gc _ -> "gc"
+  | Config_init _ -> "config_init"
   | Config_exit -> "config_exit"
   | Generic _ -> "generic"
 ;;
 
 let () =
   let path = Sys.argv.(1) in
-  let data =
-    match Io.String_path.read_file path with
-    | Ok s -> s
-    | Error exn -> raise exn
-  in
+  let data = Result.ok_exn (Io.String_path.read_file path) in
   let parser = Trace_tailer.Parser.create () in
   let events =
     Trace_tailer.Parser.feed

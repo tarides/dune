@@ -1,5 +1,15 @@
 open Import
 
+module Size = struct
+  type t =
+    { width : int
+    ; height : int
+    }
+
+  let of_pair (width, height) = { width; height }
+  let to_pair { width; height } = width, height
+end
+
 let sanitize ~preserve_newlines ~tab s =
   let len = String.length s in
   let buf = Buffer.create len in
@@ -30,6 +40,10 @@ let sanitize_string s = sanitize ~preserve_newlines:false ~tab:" " s
 
 let hsnap_or_leave ~width img =
   if I.width img < width then I.hsnap ~align:`Middle width img else img
+;;
+
+let vsnap_or_leave ~height img =
+  if I.height img < height then I.vsnap ~align:`Middle height img else img
 ;;
 
 let attr_of_ansi_color_rgb8 (c : Ansi_color.RGB8.t) =
@@ -186,6 +200,15 @@ let diagnostic_pp (diag : Dune_rpc.Private.Diagnostic.t) =
     Pp.concat ~sep:Pp.newline (main :: related_pps)
 ;;
 
+let pp_to_plain_string ~margin pp =
+  let buf = Buffer.create 128 in
+  let fmt = Format.formatter_of_buffer buf in
+  Format.pp_set_margin fmt margin;
+  Pp.to_fmt fmt pp;
+  Format.pp_print_flush fmt ();
+  Buffer.contents buf
+;;
+
 let pp_to_image ~w pp =
   sanitize_pp pp
   |> Notty.I.strf ~w "%a" (Pp.to_fmt_with_tags ~tag_handler:attr_of_user_message_style)
@@ -207,23 +230,24 @@ let horizontal_rule ~attr ~w = I.uchar attr Unicode.horizontal_bar w 1
 
 let border_box ~attr image =
   let w, h = I.(width image, height image) in
-  let border_element ?(width = 1) ?(height = 1) uchar valign halign =
-    I.uchar attr uchar width height
-    |> I.vsnap ~align:valign (h + 2)
-    |> I.hsnap ~align:halign (w + 2)
+  let horiz = I.uchar attr Unicode.box_drawings_double_horizontal w 1 in
+  let vert = I.uchar attr Unicode.box_drawings_double_vertical 1 h in
+  let top =
+    I.hcat
+      [ I.uchar attr Unicode.box_drawings_double_down_and_right 1 1
+      ; horiz
+      ; I.uchar attr Unicode.box_drawings_double_down_and_left 1 1
+      ]
   in
-  I.zcat
-    [ border_element Unicode.box_drawings_double_down_and_right `Top `Left
-    ; border_element Unicode.box_drawings_double_down_and_left `Top `Right
-    ; border_element Unicode.box_drawings_double_up_and_right `Bottom `Left
-    ; border_element Unicode.box_drawings_double_up_and_left `Bottom `Right
-    ; border_element Unicode.box_drawings_double_horizontal ~width:w `Top `Middle
-    ; border_element Unicode.box_drawings_double_horizontal ~width:w `Bottom `Middle
-    ; border_element Unicode.box_drawings_double_vertical ~height:h `Middle `Left
-    ; border_element Unicode.box_drawings_double_vertical ~height:h `Middle `Right
-    ; I.pad ~l:1 ~t:1 ~r:1 ~b:1 image
-    ; I.char A.empty ' ' (w + 2) (h + 2)
-    ]
+  let middle = I.hcat [ vert; image; vert ] in
+  let bottom =
+    I.hcat
+      [ I.uchar attr Unicode.box_drawings_double_up_and_right 1 1
+      ; horiz
+      ; I.uchar attr Unicode.box_drawings_double_up_and_left 1 1
+      ]
+  in
+  I.(vcat [ top; middle; bottom ] </> char A.empty ' ' (w + 2) (h + 2))
 ;;
 
 let box_with_title ~attr ~title ~title_attr image =
@@ -237,4 +261,10 @@ let box_with_title ~attr ~title ~title_attr image =
     |> I.vsnap ~align:`Top (I.height image + 2)
   in
   I.(title </> border_box ~attr image)
+;;
+
+let centered_box ~attr ~title ~title_attr ~size:{ Size.width; height } image =
+  box_with_title ~attr ~title ~title_attr image
+  |> vsnap_or_leave ~height
+  |> hsnap_or_leave ~width
 ;;

@@ -1,19 +1,8 @@
 open Stdune
+open Test_helpers
 module Monitor_state = Dune_monitor.Monitor_state
 module Plain = Dune_monitor.Plain
 module Diagnostic = Dune_rpc.Private.Diagnostic
-
-let make_diag id msg : Diagnostic.t =
-  { targets = []
-  ; id = Diagnostic.Id.create id
-  ; message = Pp.verbatim msg
-  ; loc = None
-  ; severity = Some Error
-  ; promotion = []
-  ; directory = None
-  ; related = []
-  }
-;;
 
 let%expect_test
     "plain mode deduplicates status and handles diagnostics, refresh, and errors"
@@ -70,8 +59,7 @@ let%expect_test "plain mode renders related diagnostic messages" =
   let buf = Buffer.create 128 in
   let output = Format.formatter_of_buffer buf in
   let plain = Plain.create ~output state in
-  let pos = { Lexing.pos_fname = "foo.ml"; pos_lnum = 1; pos_bol = 0; pos_cnum = 0 } in
-  let loc : Lexbuf.Loc.t = { start = pos; stop = pos } in
+  let loc = make_loc "foo.ml" 1 in
   let diag : Diagnostic.t =
     { (make_diag 1 "Type mismatch") with
       related = [ { message = Pp.verbatim "Expected type int"; loc } ]

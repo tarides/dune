@@ -1,4 +1,4 @@
-(dirs .github _boot :standard \ result)
+(dirs .github _boot start :standard \ result)
 
 (data_only_dirs _boot)
 
@@ -20,7 +20,7 @@
   (alias_rec boot/runtest)
   (alias_rec doc/runtest)
   (alias_rec example/runtest)
-  (alias_rec otherlibs/runtest)
+  (alias_rec otherlibs/otherlibs-core-tests)
   (alias_rec src/runtest)
   (alias_rec test/expect-tests/runtest)
   (alias_rec test/unit-tests/runtest)
@@ -28,6 +28,12 @@
   (alias test/blackbox-tests/runtest)
   (alias_rec test/blackbox-tests/utils/runtest)
   (alias_rec test/blackbox-tests/test-cases/core/runtest)))
+
+(alias
+ (name runtest-dune-monitor)
+ (deps
+  (alias_rec otherlibs/dune-monitor/runtest)
+  (alias_rec otherlibs/dune-monitor/unused-libs)))
 
 ; Tests of the integration with an external project, one directory per
 ; project. Run a shard with `dune build @runtest-<shard>`; they are also part

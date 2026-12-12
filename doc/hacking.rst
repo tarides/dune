@@ -235,10 +235,12 @@ Test Layout
 
 *Core* tests check Dune itself and run on every platform:
 ``test/blackbox-tests/test-cases/core``, ``test/expect-tests``,
-``test/unit-tests``, ``otherlibs/`` and ``src/``.
+``test/unit-tests``, ``otherlibs/`` (except ``dune-monitor``) and ``src/``.
 
 *Shards* test the integration with an external project and need its tools.
-Each has its own directory in ``test/blackbox-tests/test-cases``.
+These shards have their own directories in ``test/blackbox-tests/test-cases``.
+The ``dune-monitor`` shard instead tests the optional monitor package in
+``otherlibs/dune-monitor``.
 
 A new test goes in the shard whose tools it needs, otherwise in ``core``.
 ``repository-lint.t`` enforces this.
@@ -254,7 +256,8 @@ Aliases, defined in the root ``dune-file``:
    ``DUNE_WASM_TEST=enable``; OxCaml needs an OxCaml compiler.
 
 ``@runtest-core``
-   Everything except the shards. It lists its directories; add new ones there.
+   Everything except the shards. Add new core directories to the root
+   ``dune-file``, or to ``otherlibs/dune`` for libraries under ``otherlibs/``.
 
 ``@runtest-<shard>``
    One shard.
@@ -279,8 +282,10 @@ Jobs:
 * ``build``: opam builds on Linux, macOS, Windows and 32-bit Linux; the core
   tests on macOS, ``@runtest-windows`` on Windows (``ci/opam-ci.sh``).
 * ``nix-shard``: every shard, on Linux.
-* ``nix-check``: formatting, docs, bootstraps (OCaml 4.02, 4.14, trunk),
-  microbenchmarks.
+* ``nix-check``: formatting and docs.
+* ``nix-build-check``: bootstraps on OCaml 4.02, 4.14 and trunk, and the
+  microbenchmark build. These wait for the core tests on pull requests, but
+  start alongside them on ``main``.
 * ``nix-cache`` (``main`` only): binary caches of the Nix shells' store paths
   no public substituter serves (``ci/nix-export-binary-cache.sh``).
 * ``cygwin``, ``diff-on-checkout``: Cygwin bootstrap, line endings.
@@ -310,14 +315,26 @@ And to load the profile:
 This profile might need to be updated from time to time, since the bootstrapped
 version of Dune may become stale. This can be done by running the first command.
 
+The default shell includes the core and shard dependencies, plus development
+tools. To run tests in a smaller environment:
+
+.. code:: console
+
+   $ nix develop .#core -c make test-core
+   $ nix develop .#menhir -c make test-menhir
+
+The ``core`` shell omits tools used only by shards. Each per-shard shell,
+such as ``menhir``, adds the dependencies for that shard; the corresponding
+``make test-<shard>`` command runs only that shard. See :ref:`tests-and-ci`
+for how the suites are organized. Rocq and OxCaml use dedicated environments.
+
 We have the following shells for specific tasks:
 
 - ``nix develop .#fp`` for the default development environment with OCaml frame
   pointers enabled for profiling. Frame pointers are disabled by default.
-- ``nix develop .#slim`` for a dev environment with fewer dependencies that is
-  faster to build.
-- ``nix develop .#slim-melange``: same as above, but additionally includes the
-  ``melange`` and ``mel`` packages
+- ``nix develop .#slim`` includes the core and shard dependencies except
+  those specific to Melange, without the default shell's development tools.
+- ``nix develop .#slim-melange`` also includes the Melange shard dependencies.
 - Building documentation requires ``nix develop .#doc``.
 - ``nix develop .#rocq`` and ``nix develop .#rocq-native`` for the Rocq
   shards (see :ref:`tests-and-ci`); only ``rocq-native`` has a Rocq built with
