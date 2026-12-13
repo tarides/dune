@@ -528,7 +528,18 @@ module Processed = struct
     to_sexp ~unit_name ~opens ~pp ~reader config
   ;;
 
-  let get_configuration { per_file_config; for_; _ } ~file ~allow_ambiguous =
+  type file =
+    { original : Path.Build.t
+    ; copies : Path.Build.t list Lazy.t
+    }
+
+  let file original = { original; copies = lazy (Copy_line_directive.DB.follow original) }
+
+  let get_configuration
+        { per_file_config; for_; _ }
+        ~file:{ original = file; copies }
+        ~allow_ambiguous
+    =
     let open Option.O in
     let* match_kind, ({ kind; _ } as module_config) =
       let find file =
@@ -539,7 +550,7 @@ module Processed = struct
       match find file with
       | Some config -> Some (Exact_or_copy, config)
       | None ->
-        (match Copy_line_directive.DB.follow file |> List.filter_map ~f:find with
+        (match Lazy.force copies |> List.filter_map ~f:find with
          | config :: rest ->
            let same_source { module_config; kind; _ } =
              String.equal config.module_config.unit_name module_config.unit_name
@@ -1027,7 +1038,7 @@ module Unprocessed = struct
        let only_files =
          Dep.Map.for_alli facts ~f:(fun dep _ ->
            match (dep : Dep.t) with
-           | File _ | File_selector _ -> true
+           | File _ | Unstaged_file _ | File_selector _ -> true
            | Env _ | Alias _ | Universe -> false)
        in
        let pp_deps =
@@ -1148,7 +1159,7 @@ module Unprocessed = struct
         in
         if
           Dep.Set.for_all deps ~f:(function
-            | File _ | File_selector _ -> true
+            | File _ | Unstaged_file _ | File_selector _ -> true
             | Env _ | Alias _ | Universe -> false)
         then ppx_deps_of_builder (Action_builder.ignore env)
         else Action_builder.return ((), None)

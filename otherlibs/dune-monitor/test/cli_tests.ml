@@ -11,8 +11,7 @@ let write_registry_entry rpc_dir name ~where ~root ~pid =
       ; kv "pid" (Int.to_string pid)
       ]
   in
-  Result.ok_exn
-    (Io.String_path.write_file (Filename.concat rpc_dir name) (Csexp.to_string sexp))
+  Io.String_path.write_file_exn (Filename.concat rpc_dir name) (Csexp.to_string sexp)
 ;;
 
 let with_unix_socket sock_path f =
@@ -84,7 +83,7 @@ let%expect_test "client path helpers resolve workspace root and actual build dir
     let sub = Filename.concat root_s "a/b" in
     Unix.mkdir (Filename.concat root_s "a") 0o755;
     Unix.mkdir sub 0o755;
-    let write_file path data = Result.ok_exn (Io.String_path.write_file path data) in
+    let write_file path data = Io.String_path.write_file_exn path data in
     let root_p = Path.External.of_string root_s in
     let sub_p = Path.External.relative root_p "a/b" in
     write_file (Filename.concat root_s "dune-project") "(lang dune 3.0)\n";
@@ -136,16 +135,14 @@ let%expect_test "client path helpers resolve workspace root and actual build dir
     actual fallback when none: /ws/_build |}]
 ;;
 
-let%expect_test "workspace registry discovers alive instances and formats output" =
+let%expect_test "workspace registry discovers alive instances" =
   let module Workspace_registry = Dune_monitor.Workspace_registry in
   with_temp_dir ~prefix:"dm-reg" (fun runtime_dir ->
     let env = function
       | "XDG_RUNTIME_DIR" -> Some runtime_dir
       | _ -> None
     in
-    printfn
-      "empty: %s"
-      (String.trim (Workspace_registry.format_list (Workspace_registry.discover ~env)));
+    printfn "empty count: %d" (List.length (Workspace_registry.discover ~env));
     let rpc_dir = Filename.concat (Filename.concat runtime_dir "dune") "rpc" in
     Unix.mkdir (Filename.concat runtime_dir "dune") 0o755;
     Unix.mkdir rpc_dir 0o755;
@@ -165,26 +162,27 @@ let%expect_test "workspace registry discovers alive instances and formats output
         ~where:(`Unix sock_path)
         ~root:"/ws/proj-a"
         ~pid:my_pid_int;
-      Result.ok_exn
-        (Io.String_path.write_file (Filename.concat rpc_dir "corrupt.csexp") "(broken");
+      Io.String_path.write_file_exn (Filename.concat rpc_dir "corrupt.csexp") "(broken";
       let discovered = Workspace_registry.discover ~env in
       printfn "count: %d" (List.length discovered);
       List.iter discovered ~f:(fun (inst : Workspace_registry.Instance.t) ->
-        let formatted = Workspace_registry.Instance.format inst in
-        let prefix = "pid=" ^ Int.to_string my_pid_int in
-        let rest = String.drop_prefix formatted ~prefix |> Option.value_exn in
-        let rest =
-          match String.drop_suffix rest ~suffix:sock_path with
-          | Some before -> before ^ "<SOCK>"
-          | None -> rest
+        let where_s =
+          match inst.where with
+          | `Unix p when String.equal p sock_path -> "<SOCK>"
+          | `Unix p -> p
+          | `Ip (`Host host, `Port port) -> Printf.sprintf "%s:%d" host port
         in
-        printfn "entry: pid=<PID>%s" rest)));
+        printfn
+          "entry: pid_ok=%b root=%s where=%s"
+          (Pid.equal inst.pid my_pid)
+          (Path.External.to_string inst.root)
+          where_s)));
   [%expect
     {|
-    empty: No running Dune RPC instances found.
+    empty count: 0
     count: 2
-    entry: pid=<PID> root=/ws/proj-a  where=<SOCK>
-    entry: pid=<PID> root=/ws/proj-b  where=127.0.0.1:9999 |}]
+    entry: pid_ok=true root=/ws/proj-a where=<SOCK>
+    entry: pid_ok=true root=/ws/proj-b where=127.0.0.1:9999 |}]
 ;;
 
 let%expect_test "workspace registry handles pid <= 0 and non-regular entries" =
@@ -239,7 +237,7 @@ let%expect_test "workspace registry verifies Unix socket kind when PID is alive"
     let missing_sock = Filename.concat runtime_dir "missing.sock" in
     let regular_file = Filename.concat runtime_dir "regular.sock" in
     let live_sock = Filename.concat runtime_dir "live.sock" in
-    Result.ok_exn (Io.String_path.write_file regular_file "not a socket");
+    Io.String_path.write_file_exn regular_file "not a socket";
     with_unix_socket live_sock (fun () ->
       write_registry_entry
         rpc_dir

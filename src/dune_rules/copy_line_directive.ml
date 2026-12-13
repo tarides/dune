@@ -18,8 +18,8 @@ module DB = struct
   let needs_dumping = ref false
   let file = Path.relative Path.build_dir ".copy-db"
 
+  (* Only the build process keeps the table between actions. *)
   let t =
-    (* This mutable table is safe: it's only observed by [$ dune ocaml merlin] *)
     lazy
       (match Persistent.load file with
        | None -> Path.Build.Table.create 128
@@ -35,13 +35,13 @@ module DB = struct
 
   let () = At_exit.at_exit_ignore Dune_trace.at_exit dump
 
-  let destinations =
-    lazy
-      (Path.Build.Table.foldi
-         (Lazy.force t)
-         ~init:Path.Build.Map.empty
-         ~f:(fun dst src acc -> Path.Build.Map.add_multi acc src dst)
-       |> Path.Build.Map.map ~f:(List.sort ~compare:Path.Build.compare))
+  let load_destinations () =
+    match Persistent.load file with
+    | None -> Path.Build.Map.empty
+    | Some table ->
+      Path.Build.Table.foldi table ~init:Path.Build.Map.empty ~f:(fun dst src acc ->
+        Path.Build.Map.add_multi acc src dst)
+      |> Path.Build.Map.map ~f:(List.sort ~compare:Path.Build.compare)
   ;;
 
   let follow =
@@ -60,7 +60,7 @@ module DB = struct
           loop destinations visited (path :: acc) rest)
     in
     fun path ->
-      let destinations = Lazy.force destinations in
+      let destinations = load_destinations () in
       let paths = Path.Build.Map.find destinations path |> Option.value ~default:[] in
       loop destinations (Path.Build.Set.singleton path) [] paths
   ;;
@@ -104,7 +104,7 @@ module Spec = struct
   ;;
 
   let action (src, dst, merlin) ~ectx:_ ~eenv:_ =
-    Io.with_file_in src ~f:(fun ic ->
+    Io.with_file_in_exn src ~f:(fun ic ->
       Path.build dst
       |> Io.with_file_out ~f:(fun oc ->
         let fn = Path.drop_optional_build_context_maybe_sandboxed src in
