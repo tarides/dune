@@ -528,12 +528,36 @@ module Processed = struct
     to_sexp ~unit_name ~opens ~pp ~reader config
   ;;
 
+  let follow_copies =
+    let rec loop destinations visited acc = function
+      | [] -> List.rev acc
+      | path :: rest ->
+        if Path.Build.Set.mem visited path
+        then loop destinations visited acc rest
+        else (
+          let visited = Path.Build.Set.add visited path in
+          let rest =
+            match Path.Build.Map.find destinations path with
+            | None -> rest
+            | Some paths -> paths @ rest
+          in
+          loop destinations visited (path :: acc) rest)
+    in
+    fun destinations path ->
+      let paths = Path.Build.Map.find destinations path |> Option.value ~default:[] in
+      loop destinations (Path.Build.Set.singleton path) [] paths
+  ;;
+
   type file =
     { original : Path.Build.t
     ; copies : Path.Build.t list Lazy.t
     }
 
-  let file original = { original; copies = lazy (Copy_line_directive.DB.follow original) }
+  let file original =
+    { original
+    ; copies = lazy (follow_copies (Copy_line_directive.DB.load_destinations ()) original)
+    }
+  ;;
 
   let get_configuration
         { per_file_config; for_; _ }
@@ -1118,6 +1142,66 @@ module Unprocessed = struct
     Action_builder.of_memo dirs
   ;;
 
+  let module_configs modules ~more_src_dirs =
+    let+ dirs = Memo.List.filter_map more_src_dirs ~f:Source_tree.find_dir in
+    let source_dirs =
+      List.fold_left dirs ~init:Path.Source.Map.empty ~f:(fun dirs dir ->
+        Path.Source.Map.set
+          dirs
+          (Source_tree.Dir.path dir)
+          (Source_tree.Dir.filenames dir))
+    in
+    modules
+    |> Modules.With_vlib.drop_vlib
+    |> Modules.fold ~init:[] ~f:(fun m init ->
+      let sources =
+        let source kind =
+          match Module.source m ~ml_kind:kind with
+          | None -> None
+          | Some source ->
+            let path = Module.File.original_path source |> Path.as_in_build_dir_exn in
+            let counterpart_kind =
+              match kind with
+              | Ml_kind.Impl -> Ml_kind.Intf
+              | Intf -> Ml_kind.Impl
+            in
+            let has_counterpart =
+              match Module.source m ~ml_kind:counterpart_kind with
+              | None -> false
+              | Some source ->
+                let source =
+                  Module.File.original_path source
+                  |> Path.drop_optional_build_context_src_exn
+                in
+                (match
+                   Path.Source.Map.find source_dirs (Path.Source.parent_exn source)
+                 with
+                 | None -> false
+                 | Some files ->
+                   Filename.Array.Set.mem files (Path.Source.basename source))
+            in
+            Some { Processed.path; kind; has_counterpart }
+        in
+        match source Impl, source Intf with
+        | None, None -> []
+        | Some source, None | None, Some source -> [ source ]
+        | ( Some ({ path = impl; _ } as impl_source)
+          , Some ({ path = intf; _ } as intf_source) ) ->
+          (* Preserve the legacy fallback preference for later filenames. *)
+          (match Path.Build.compare impl intf with
+           | Eq -> [ impl_source ]
+           | Lt -> [ impl_source; intf_source ]
+           | Gt -> [ intf_source; impl_source ])
+      in
+      match sources with
+      | [] -> init
+      | _ :: _ ->
+        let module_path = Module.path m in
+        let unit_name = Module_name.Unique.to_string (Module.obj_name m) in
+        let opens = Modules.With_vlib.local_open modules m in
+        { Processed.opens; module_path; unit_name; sources } :: init)
+  ;;
+
   let process
         ({ modules
          ; ident = _
@@ -1252,73 +1336,8 @@ module Unprocessed = struct
         ; pp_deps
         }
       , indexes_digest )
-    and+ source_dirs =
-      Action_builder.of_memo
-        (let open Memo.O in
-         let+ dirs = Memo.List.filter_map more_src_dirs ~f:Source_tree.find_dir in
-         List.fold_left dirs ~init:Path.Source.Map.empty ~f:(fun dirs dir ->
-           Path.Source.Map.set
-             dirs
-             (Source_tree.Dir.path dir)
-             (Source_tree.Dir.filenames dir)))
-    in
-    let module_configs =
-      modules
-      |> Modules.With_vlib.drop_vlib
-      |> Modules.fold ~init:[] ~f:(fun m init ->
-        let sources =
-          let source kind =
-            match Module.source m ~ml_kind:kind with
-            | None -> None
-            | Some source ->
-              let path = Module.File.original_path source |> Path.as_in_build_dir_exn in
-              let counterpart_kind =
-                match kind with
-                | Ml_kind.Impl -> Ml_kind.Intf
-                | Intf -> Ml_kind.Impl
-              in
-              let has_counterpart =
-                match Module.source m ~ml_kind:counterpart_kind with
-                | None -> false
-                | Some source ->
-                  let source =
-                    Module.File.original_path source
-                    |> Path.drop_optional_build_context_src_exn
-                  in
-                  (match
-                     Path.Source.Map.find source_dirs (Path.Source.parent_exn source)
-                   with
-                   | None -> false
-                   | Some files ->
-                     Filename.Array.Set.mem files (Path.Source.basename source))
-              in
-              Some { Processed.path; kind; has_counterpart }
-          in
-          match source Impl, source Intf with
-          | None, None -> []
-          | Some source, None | None, Some source -> [ source ]
-          | ( Some ({ path = impl; _ } as impl_source)
-            , Some ({ path = intf; _ } as intf_source) ) ->
-            (* Preserve the legacy fallback preference for later filenames. *)
-            (match Path.Build.compare impl intf with
-             | Eq -> [ impl_source ]
-             | Lt -> [ impl_source; intf_source ]
-             | Gt -> [ intf_source; impl_source ])
-        in
-        match sources with
-        | [] -> init
-        | _ :: _ ->
-          let module_path = Module.path m in
-          let unit_name = Module_name.Unique.to_string (Module.obj_name m) in
-          let opens = Modules.With_vlib.local_open modules m in
-          { Processed.opens; module_path; unit_name; sources } :: init)
-    in
-    ( { Processed.Unindexed.config
-      ; modules = module_configs
-      ; pp_config
-      ; readers
-      ; for_ = t.config.for_
-      }
+    and+ modules = Action_builder.of_memo (module_configs modules ~more_src_dirs) in
+    ( { Processed.Unindexed.config; modules; pp_config; readers; for_ = t.config.for_ }
     , indexes_digest )
   ;;
 end

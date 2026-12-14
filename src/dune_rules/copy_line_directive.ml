@@ -1,5 +1,7 @@
 open Import
 
+type sources = Path.Build.t option Action_builder.t Path.Build.Map.t
+
 module DB = struct
   (* Needed to tell resolve the configuration of sources merlin gives us.
 
@@ -42,27 +44,6 @@ module DB = struct
       Path.Build.Table.foldi table ~init:Path.Build.Map.empty ~f:(fun dst src acc ->
         Path.Build.Map.add_multi acc src dst)
       |> Path.Build.Map.map ~f:(List.sort ~compare:Path.Build.compare)
-  ;;
-
-  let follow =
-    let rec loop destinations visited acc = function
-      | [] -> List.rev acc
-      | path :: rest ->
-        if Path.Build.Set.mem visited path
-        then loop destinations visited acc rest
-        else (
-          let visited = Path.Build.Set.add visited path in
-          let rest =
-            match Path.Build.Map.find destinations path with
-            | None -> rest
-            | Some paths -> paths @ rest
-          in
-          loop destinations visited (path :: acc) rest)
-    in
-    fun path ->
-      let destinations = load_destinations () in
-      let paths = Path.Build.Map.find destinations path |> Option.value ~default:[] in
-      loop destinations (Path.Build.Set.singleton path) [] paths
   ;;
 
   let set ~src ~dst =
@@ -120,13 +101,12 @@ end
 module A = Action_ext.Make (Spec)
 
 let action (context : Context.t) ~src ~dst =
-  A.action (src, dst, if Context.merlin context then Spec.Yes else No)
+  A.action (src, dst, if Context.merlin context then Spec.Yes else No) |> Action.Full.make
 ;;
 
 let builder context ~src ~dst =
   let open Action_builder.O in
   Action_builder.with_file_targets
     ~file_targets:[ dst ]
-    (Action_builder.path src
-     >>> Action_builder.return (Action.Full.make (action context ~src ~dst)))
+    (Action_builder.path src >>> Action_builder.return (action context ~src ~dst))
 ;;
