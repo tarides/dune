@@ -117,6 +117,12 @@ module Session = struct
     |> Result.ok_exn
   ;;
 
+  let is_closed t =
+    match t.state with
+    | Closed -> true
+    | Open _ -> false
+  ;;
+
   let close_fd t =
     let* () = Fiber.return () in
     match t.state with
@@ -153,7 +159,7 @@ module Session = struct
       let rec refill () =
         if Io_buffer.length in_buf > 0
         then Fiber.return (Ok `Continue)
-        else if open_.read_eof
+        else if open_.read_eof || is_closed t
         then Fiber.return (Ok `Eof)
         else (
           let task =
@@ -218,8 +224,8 @@ module Session = struct
             let n' = Io_buffer.read_into_buffer in_buf buf ~max_len:n in
             atom parser (n - n')
       in
-      let+ res =
-        let* res = Fiber.Mutex.with_lock read_mutex ~f:(fun () -> read Stack.Empty) in
+      Fiber.Mutex.with_lock read_mutex ~f:(fun () ->
+        let* res = if is_closed t then Fiber.return (Ok None) else read Stack.Empty in
         match res with
         | Error exn ->
           let error = Printexc.to_string exn in
@@ -250,9 +256,7 @@ module Session = struct
               ~id:(Id.to_int t.id)
               ~success:true
               ~error:None);
-          Fiber.return @@ Some sexp
-      in
-      res
+          Fiber.return (Some sexp))
   ;;
 
   external send : Unix.file_descr -> Bytes.t -> int -> int -> int = "dune_send"
@@ -264,9 +268,11 @@ module Session = struct
     | _ -> Unix.single_write fd bytes pos len
   ;;
 
-  let rec csexp_write_loop fd out_buf token =
+  let rec csexp_write_loop t fd out_buf token =
     if Io_buffer.flushed out_buf token
     then Fiber.return (Ok ())
+    else if is_closed t
+    then Fiber.return (Error `Cancelled)
     else
       (* We always make sure to try and write the entire buffer.
          This should minimize the amount of [write] calls we need
@@ -292,7 +298,7 @@ module Session = struct
       | Error _ as e -> Fiber.return e
       | Ok (`Exn exn) -> Fiber.return (Error (`Exn exn))
       | Ok `Cancelled -> Fiber.return (Error `Cancelled)
-      | Ok `Continue -> csexp_write_loop fd out_buf token
+      | Ok `Continue -> csexp_write_loop t fd out_buf token
   ;;
 
   let write t sexps =
@@ -302,22 +308,23 @@ module Session = struct
     match t.state with
     | Closed -> Fiber.return (Error `Closed)
     | Open { fd; out_buf; write_mutex; _ } ->
-      let* res =
-        Fiber.Mutex.with_lock write_mutex ~f:(fun () ->
+      Fiber.Mutex.with_lock write_mutex ~f:(fun () ->
+        if is_closed t
+        then Fiber.return (Error `Closed)
+        else (
           Io_buffer.write_csexps out_buf sexps;
           let flush_token = Io_buffer.flush_token out_buf in
-          csexp_write_loop fd out_buf flush_token)
-      in
-      (match res with
-       | Ok () -> Fiber.return (Ok ())
-       | Error error ->
-         (match error with
-          | `Cancelled -> ()
-          | `Exn exn ->
-            Dune_trace.emit Rpc (fun () ->
-              Dune_trace.Event.Rpc.dropped_write_client_disconnect exn));
-         let+ () = close_fd t in
-         Error `Closed)
+          csexp_write_loop t fd out_buf flush_token
+          >>= function
+          | Ok () -> Fiber.return (Ok ())
+          | Error error ->
+            (match error with
+             | `Cancelled -> ()
+             | `Exn exn ->
+               Dune_trace.emit Rpc (fun () ->
+                 Dune_trace.Event.Rpc.dropped_write_client_disconnect exn));
+            let+ () = close_fd t in
+            Error `Closed))
   ;;
 
   let close t =
@@ -401,7 +408,12 @@ module Server = struct
          | Error `Cancelled ->
            let+ () = stop t in
            Ok None
-         | Ok (fd, _) -> Fiber.return (Ok (Some fd)))
+         | Ok (fd, _) ->
+           if not t.running
+           then (
+             Fd.close fd;
+             Fiber.return (Ok None))
+           else Fiber.return (Ok (Some fd)))
     ;;
   end
 
@@ -522,6 +534,14 @@ module Client = struct
     | Error exn -> Error exn
   ;;
 
+  let close_fd t =
+    match t.fd with
+    | None -> Fiber.return ()
+    | Some fd ->
+      t.fd <- None;
+      Async_io.close fd
+  ;;
+
   let connect t =
     let* () = Fiber.return () in
     let backtrace = Printexc.get_callstack 10 in
@@ -529,20 +549,23 @@ module Client = struct
     | Error exn -> Fiber.return (Error { Exn_with_backtrace.exn; backtrace })
     | Ok fd ->
       t.fd <- Some fd;
-      Async_io.connect Socket.connect fd t.sockaddr
-      >>| (function
-       | Ok () ->
-         t.fd <- None;
-         Ok (Session.create fd)
-       | Error `Cancelled ->
-         Fd.close fd;
-         t.fd <- None;
-         let exn = Failure "connect cancelled" in
-         Error { Exn_with_backtrace.exn; backtrace }
-       | Error (`Exn exn) ->
-         Fd.close fd;
-         t.fd <- None;
-         Error { Exn_with_backtrace.exn; backtrace })
+      Fiber.finalize
+        ~finally:(fun () -> close_fd t)
+        (fun () ->
+           Async_io.connect Socket.connect fd t.sockaddr
+           >>| function
+           | Ok () ->
+             (match t.fd with
+              | Some fd' when Fd.equal fd fd' ->
+                t.fd <- None;
+                Ok (Session.create fd)
+              | _ ->
+                let exn = Failure "connect cancelled" in
+                Error { Exn_with_backtrace.exn; backtrace })
+           | Error `Cancelled ->
+             let exn = Failure "connect cancelled" in
+             Error { Exn_with_backtrace.exn; backtrace }
+           | Error (`Exn exn) -> Error { Exn_with_backtrace.exn; backtrace })
   ;;
 
   let connect_exn t =
@@ -553,10 +576,7 @@ module Client = struct
   ;;
 
   let stop t =
-    match t.fd with
-    | None -> ()
-    | Some fd ->
-      t.fd <- None;
-      Fd.close fd
+    let* () = Fiber.return () in
+    close_fd t
   ;;
 end

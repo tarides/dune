@@ -434,20 +434,14 @@ module Event = struct
 end
 
 module H = struct
-  type 'a base =
-    { on_init : 'a Session.Stage1.t -> Initialize.Request.t -> 'a Fiber.t
+  type 'a stage1 =
+    { builder : 'a Session.t V.Builder.t
+    ; on_init : 'a Session.Stage1.t -> Initialize.Request.t -> 'a Fiber.t
     ; on_terminate : 'a Session.Stage1.t -> unit Fiber.t
     ; on_upgrade : 'a Session.t -> Menu.t -> unit Fiber.t
     ; version : int * int
-    }
-
-  type 'a stage1 =
-    { base : 'a base
-    ; builder : 'a Session.t V.Builder.t
     ; known_versions : Int.Set.t Method.Name.Map.t
     }
-
-  type 'a t = { handler : 'a Session.t V.Handler.t }
 
   let abort ?payload (session : _ Session.Stage1.t) ~message =
     let open Fiber.O in
@@ -463,10 +457,10 @@ module H = struct
 
   (* TODO catch and convert dispatch users *)
 
-  let dispatch_notification (type a) (t : a t) (session : a Session.t) meth_ n =
+  let dispatch_notification (type a) (session : a Session.t) meth_ n =
     let kind = Notification in
     Event.emit (Message { kind; meth_; stage = `Start }) (Session.id session);
-    let+ result = V.Handler.handle_notification t.handler session n in
+    let+ result = V.Handler.handle_notification session.handler session n in
     let () =
       match result with
       | Error e ->
@@ -484,7 +478,7 @@ module H = struct
     Event.emit (Message { kind; meth_; stage = `Stop }) (Session.id session)
   ;;
 
-  let dispatch_request (type a) (t : a t) (session : a Session.t) meth_ r id =
+  let dispatch_request (type a) (session : a Session.t) meth_ r id =
     let kind = Request id in
     Event.emit (Message { kind; meth_; stage = `Start }) (Session.id session);
     let () = Session.Stage1.request_started session.base (id, r) in
@@ -493,7 +487,7 @@ module H = struct
          let* response =
            let+ result =
              Fiber.collect_errors (fun () ->
-               V.Handler.handle_request t.handler session (id, r))
+               V.Handler.handle_request session.handler session (id, r))
            in
            match result with
            | Ok response -> `Response response
@@ -526,7 +520,7 @@ module H = struct
       ~finally:(fun () -> Session.Stage1.request_finished session.base id)
   ;;
 
-  let run_session (type a) (t : a t) (session : a Session.t) =
+  let run_session (type a) (session : a Session.t) =
     let open Fiber.O in
     let dispatch_in_pool f =
       match session.base.close.state with
@@ -545,9 +539,9 @@ module H = struct
              match message with
              | Response resp -> Session.Stage1.response session.base resp
              | Notification n ->
-               dispatch_in_pool (fun () -> dispatch_notification t session n.method_ n)
+               dispatch_in_pool (fun () -> dispatch_notification session n.method_ n)
              | Request (id, r) ->
-               dispatch_in_pool (fun () -> dispatch_request t session r.method_ r id)
+               dispatch_in_pool (fun () -> dispatch_request session r.method_ r id)
            in
            loop ())
     in
@@ -569,7 +563,7 @@ module H = struct
            ~message:
              "Notification unexpected. You must complete version negotiation first."
        | Request (id, call) ->
-         (match Version_negotiation.Request.of_call ~version:t.base.version call with
+         (match Version_negotiation.Request.of_call ~version:t.version call with
           | Error e ->
             let+ (_ : [> `Closed | `Ok ]) =
               Session.Stage1.write session (Response (id, Error e))
@@ -600,8 +594,8 @@ module H = struct
                   let handler = V.Builder.to_handler t.builder ~session_version ~menu in
                   session.menu <- Some menu;
                   let session = Session.of_stage1 session handler in
-                  let* () = t.base.on_upgrade session menu in
-                  run_session { handler } session))))
+                  let* () = t.on_upgrade session menu in
+                  run_session session))))
   ;;
 
   let handle (type a) (t : a stage1) (session : a Session.Stage1.t) =
@@ -617,7 +611,7 @@ module H = struct
        | Notification _ ->
          abort session ~message:"Notification unexpected. You must initialize first."
        | Request (id, call) ->
-         (match Initialize.Request.of_call ~version:t.base.version call with
+         (match Initialize.Request.of_call ~version:t.version call with
           | Error e ->
             let+ (_ : [> `Closed | `Ok ]) =
               Session.Stage1.write session (Response (id, Error e))
@@ -629,7 +623,7 @@ module H = struct
             then
               abort session ~message:"The server and client use incompatible protocols."
             else
-              let* a = t.base.on_init session init in
+              let* a = t.on_init session init in
               let () = session.state <- Initialized { init; state = a } in
               let response =
                 Ok (Initialize.Response.to_response (Initialize.Response.create ()))
@@ -649,13 +643,13 @@ module H = struct
       ; version : int * int
       }
 
-    let to_handler { builder; on_terminate; on_init; version; on_upgrade } =
+    let to_handler { builder; on_terminate; on_init; version; on_upgrade } : _ stage1 =
       let known_versions =
         V.Builder.registered_procedures builder
         |> Method.Name.Map.of_list_map_exn ~f:(fun (name, gens) ->
           name, Int.Set.of_list gens)
       in
-      { builder; base = { on_init; on_terminate; on_upgrade; version }; known_versions }
+      { builder; on_init; on_terminate; on_upgrade; version; known_versions }
     ;;
 
     let create
@@ -715,7 +709,9 @@ module H = struct
       implement_poll
         rpc
         proc
-        ~on_cancel:(fun _session poller -> Long_poll.Active_set.cancel active_set poller)
+        ~on_cancel:(fun _session poller ->
+          Long_poll.Active_set.cancel active_set poller;
+          Fiber.return ())
         ~on_poll:(Long_poll.make_on_poll active_set source ~equal ~diff)
     ;;
 
@@ -755,96 +751,101 @@ let close_all active_sessions =
     Session.Stage1.close session)
 ;;
 
+let serve_with_active_sessions
+      (type s)
+      (module S : Session with type t = s)
+      active_sessions
+      sessions
+      (Server handler)
+  =
+  Fiber.Stream.In.parallel_iter sessions ~f:(fun raw_session ->
+    let id = Session.Id.gen () in
+    let pool = Fiber.Pool.create () in
+    let session =
+      Session.Stage1.create
+        ~id
+        ~pool
+        ~name:(S.name raw_session)
+        ~version:handler.version
+        ~on_terminate:handler.on_terminate
+        (Session.Chan ((module S), raw_session))
+    in
+    Table.set active_sessions id (Active_session session);
+    Console.Status_line.refresh ();
+    Fiber.finalize_now
+      (fun () ->
+         Event.emit (Session `Start) id;
+         let+ res =
+           Fiber.map_reduce_errors
+             (module Monoid.Unit)
+             (fun () ->
+                Fiber.fork_and_join_unit
+                  (fun () -> Fiber.Pool.run pool)
+                  (fun () ->
+                     Fiber.finalize
+                       (fun () -> H.handle handler session)
+                       ~finally:(fun () -> Session.Stage1.close session)))
+             ~on_error:(fun exn ->
+               (* TODO report errors in dune_stats as well *)
+               (match exn.exn with
+                | Dune_util.Report_error.Already_reported -> ()
+                | _ ->
+                  Log.warn
+                    "encountered error serving rpc client"
+                    [ "id", Dyn.int (Session.Id.to_int id)
+                    ; "error", Exn_with_backtrace.to_dyn exn
+                    ];
+                  Dune_util.Report_error.report exn);
+               Session.Stage1.close session)
+         in
+         Event.emit (Session `Stop) id;
+         match res with
+         | Ok () -> ()
+         | Error () ->
+           (* already reported above *)
+           ())
+      ~finally:(fun () ->
+        Table.remove active_sessions id;
+        Console.Status_line.refresh ()))
+;;
+
 module Make (S : Session) = struct
-  open Fiber.O
-
-  let serve_with_active_sessions active_sessions sessions (Server handler) =
-    Fiber.Stream.In.parallel_iter sessions ~f:(fun raw_session ->
-      let id = Session.Id.gen () in
-      let pool = Fiber.Pool.create () in
-      let session =
-        Session.Stage1.create
-          ~id
-          ~pool
-          ~name:(S.name raw_session)
-          ~version:handler.base.version
-          ~on_terminate:handler.base.on_terminate
-          (Session.Chan ((module S), raw_session))
-      in
-      Table.set active_sessions id (Active_session session);
-      Console.Status_line.refresh ();
-      Fiber.finalize_now
-        (fun () ->
-           Event.emit (Session `Start) id;
-           let+ res =
-             Fiber.map_reduce_errors
-               (module Monoid.Unit)
-               (fun () ->
-                  Fiber.fork_and_join_unit
-                    (fun () -> Fiber.Pool.run pool)
-                    (fun () ->
-                       Fiber.finalize
-                         (fun () ->
-                            let* () = H.handle handler session in
-                            Session.Stage1.close session)
-                         ~finally:(fun () -> Fiber.Pool.close pool)))
-               ~on_error:(fun exn ->
-                 (* TODO report errors in dune_stats as well *)
-                 (match exn.exn with
-                  | Dune_util.Report_error.Already_reported -> ()
-                  | _ ->
-                    Log.warn
-                      "encountered error serving rpc client"
-                      [ "id", Dyn.int (Session.Id.to_int id)
-                      ; "error", Exn_with_backtrace.to_dyn exn
-                      ];
-                    Dune_util.Report_error.report exn);
-                 Session.Stage1.close session)
-           in
-           Event.emit (Session `Stop) id;
-           match res with
-           | Ok () -> ()
-           | Error () ->
-             (* already reported above *)
-             ())
-        ~finally:(fun () ->
-          Table.remove active_sessions id;
-          Console.Status_line.refresh ()))
-  ;;
-
   let serve sessions server =
-    serve_with_active_sessions (Table.create (module Session.Id) 16) sessions server
+    serve_with_active_sessions
+      (module S)
+      (Table.create (module Session.Id) 16)
+      sessions
+      server
   ;;
 end
 
 module Handler = H.Builder
 
-let serve_with_active_sessions active_sessions =
-  let module M = Make (struct
-      include Csexp_rpc.Session
+module Csexp_session = struct
+  include Csexp_rpc.Session
 
-      let name _ = "dune"
-    end)
-  in
-  M.serve_with_active_sessions active_sessions
+  let name _ = "dune"
+end
+
+let serve_csexp active_sessions sessions server =
+  serve_with_active_sessions (module Csexp_session) active_sessions sessions server
 ;;
 
 let serve sessions server =
-  serve_with_active_sessions (Table.create (module Session.Id) 16) sessions server
+  serve_csexp (Table.create (module Session.Id) 16) sessions server
 ;;
 
 module Lifecycle = struct
   type nonrec t =
-    { handler : t
-    ; registry : Rpc_registry.t
+    { registry : Rpc_registry.t
     ; server : Csexp_rpc.Server.t
     ; active_sessions : (Session.Id.t, active_session) Table.t
     }
 
-  let create ~handler ~root ~where ~registry:registry_mode ~server =
+  let create ~root ~where ~registry:registry_mode ~server =
     let registry = Rpc_registry.create ~root ~where registry_mode in
     Rpc_registry.register registry;
-    { handler; registry; server; active_sessions = Table.create (module Session.Id) 16 }
+    { registry; server; active_sessions = Table.create (module Session.Id) 16 }
   ;;
 
   let print_uncaught_rpc_error exn =
@@ -857,10 +858,19 @@ module Lifecycle = struct
     | count -> Pp.textf "[rpc %d]" count
   ;;
 
-  let run t =
+  let stop t =
+    Fiber.finalize_now
+      (fun () ->
+         Fiber.finalize
+           (fun () -> Csexp_rpc.Server.stop t.server)
+           ~finally:(fun () -> close_all t.active_sessions))
+      ~finally:(fun () -> Rpc_registry.cleanup t.registry)
+  ;;
+
+  let run t handler =
     let run_server () =
       let* sessions = Csexp_rpc.Server.serve t.server in
-      serve_with_active_sessions t.active_sessions sessions t.handler
+      serve_csexp t.active_sessions sessions handler
     in
     let run_with_cleanup () =
       Fiber.finalize
@@ -868,23 +878,12 @@ module Lifecycle = struct
            Fiber.with_error_handler run_server ~on_error:(fun exn ->
              print_uncaught_rpc_error exn;
              Exn_with_backtrace.reraise exn))
-        ~finally:(fun () ->
-          Fiber.finalize_now
-            (fun () -> close_all t.active_sessions)
-            ~finally:(fun () -> Rpc_registry.cleanup t.registry))
+        ~finally:(fun () -> stop t)
     in
     let section =
       Console.Status_line.add_section (Live (fun () -> pp_active_sessions t))
     in
     Fiber.finalize_now run_with_cleanup ~finally:(fun () ->
       Console.Status_line.remove_section section)
-  ;;
-
-  let stop t =
-    Fiber.finalize_now
-      (fun () ->
-         let* () = Csexp_rpc.Server.stop t.server in
-         close_all t.active_sessions)
-      ~finally:(fun () -> Rpc_registry.cleanup t.registry)
   ;;
 end
