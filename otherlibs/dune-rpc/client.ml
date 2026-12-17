@@ -129,6 +129,14 @@ struct
   open Fiber.O
   module V = Versioned.Make (Fiber)
 
+  let collect_first_error ~where f =
+    let+ res = Fiber.collect_errors f in
+    match res with
+    | Ok x -> Ok x
+    | Error (exn :: _) -> Error exn
+    | Error [] -> Code_error.raise (where ^ " failed with no exception") []
+  ;;
+
   module Chan = struct
     type t =
       { mutable closed_write : bool
@@ -160,14 +168,15 @@ struct
       match t.disconnected with
       | `Filled -> Fiber.return None
       | `Pending _ ->
-        let* result = Fiber.collect_errors (fun () -> Chan.read t.chan) in
+        let* result =
+          collect_first_error ~where:"Chan.read" (fun () -> Chan.read t.chan)
+        in
         (match result with
          | Ok (Some _ as res) -> Fiber.return res
          | Ok None ->
            let+ () = mark_disconnected t in
            None
-         | Error [] -> Code_error.raise "Chan.read failed with no exception" []
-         | Error (exn :: _) ->
+         | Error exn ->
            let* () = mark_disconnected t in
            raise exn)
     ;;
@@ -190,13 +199,12 @@ struct
       else
         (* CR-soon rgrinberg: catch [Chan.write] errors here *)
         let+ res =
-          Fiber.collect_errors (fun () ->
+          collect_first_error ~where:"Chan.write" (fun () ->
             List.map ~f:(Conv.to_sexp Packet.sexp) packet |> Chan.write t.chan)
         in
         match res with
         | Ok () -> `Ok
-        | Error [] -> assert false
-        | Error (exn :: _) -> `Exn exn
+        | Error exn -> `Exn exn
     ;;
   end
 
@@ -204,29 +212,41 @@ struct
     type t
 
     val create : unit -> t
+    val is_pre_handshake : t -> bool
+    val mark_negotiated : t -> unit
     val await : t -> unit V.Handler.t option Fiber.t
     val initialize : t -> unit V.Handler.t -> unit Fiber.t
     val close : t -> unit Fiber.t
   end = struct
     type state =
-      | Pending of unit V.Handler.t option Fiber.Ivar.t
+      | Pre_handshake
+      | Negotiated of unit V.Handler.t option Fiber.Ivar.t
       | Initialized of unit V.Handler.t
       | Closed
 
     type t = { mutable state : state }
 
-    let create () = { state = Pending (Fiber.Ivar.create ()) }
+    let create () = { state = Pre_handshake }
+
+    let is_pre_handshake t =
+      match t.state with
+      | Pre_handshake -> true
+      | Negotiated _ | Initialized _ | Closed -> false
+    ;;
 
     let state_name = function
-      | Pending _ -> "Pending"
+      | Pre_handshake -> "Pre_handshake"
+      | Negotiated _ -> "Negotiated"
       | Initialized _ -> "Initialized"
       | Closed -> "Closed"
     ;;
 
     let transition t next =
       match t.state, next with
-      | Pending _, Initialized _
-      | Pending _, Closed
+      | Pre_handshake, Negotiated _
+      | Pre_handshake, Closed
+      | Negotiated _, Initialized _
+      | Negotiated _, Closed
       | Initialized _, Closed
       | Closed, Closed -> t.state <- next
       | from, to_ ->
@@ -235,29 +255,36 @@ struct
           [ "from", Dyn.string (state_name from); "to", Dyn.string (state_name to_) ]
     ;;
 
+    let mark_negotiated t =
+      match t.state with
+      | Pre_handshake -> transition t (Negotiated (Fiber.Ivar.create ()))
+      | Negotiated _ | Initialized _ | Closed -> ()
+    ;;
+
     let await t =
       match t.state with
       | Initialized handler -> Fiber.return (Some handler)
       | Closed -> Fiber.return None
-      | Pending ivar -> Fiber.Ivar.read ivar
+      | Negotiated ivar -> Fiber.Ivar.read ivar
+      | Pre_handshake -> Code_error.raise "await_handler called before handshake" []
     ;;
 
     let initialize t handler =
       match t.state with
-      | Pending ivar ->
+      | Negotiated ivar ->
         transition t (Initialized handler);
         Fiber.Ivar.fill ivar (Some handler)
-      | Initialized _ | Closed ->
+      | Pre_handshake | Initialized _ | Closed ->
         transition t (Initialized handler);
         Fiber.return ()
     ;;
 
     let close t =
       match t.state with
-      | Pending ivar ->
+      | Negotiated ivar ->
         transition t Closed;
         Fiber.Ivar.fill ivar None
-      | Initialized _ | Closed ->
+      | Pre_handshake | Initialized _ | Closed ->
         transition t Closed;
         Fiber.return ()
     ;;
@@ -280,7 +307,6 @@ struct
     ; initialize : Initialize.Request.t
     ; mutable next_id : int
     ; mutable state : state
-    ; mutable handshake_received : bool
     ; handler : Handler_state.t
     ; on_preemptive_abort : Message.t -> unit Fiber.t
     }
@@ -307,11 +333,15 @@ struct
     | Terminated _ -> Fiber.return ()
     | Running ->
       t.state <- Terminated error;
-      let ivars = ref [] in
-      Table.filteri_inplace t.requests ~f:(fun ~key:_ ~data:ivar ->
-        ivars := ivar :: !ivars;
-        false);
-      let ivars () =
+      let ivars =
+        Table.fold t.requests ~init:[] ~f:(fun status acc ->
+          match status with
+          | `Cancelled -> acc
+          | `Pending ivar -> ivar :: acc)
+        |> ref
+      in
+      Table.clear t.requests;
+      let next_ivar () =
         Fiber.return
           (match !ivars with
            | [] -> None
@@ -329,10 +359,17 @@ struct
              (fun () -> Chan.close t.chan)
              (fun () -> Handler_state.close t.handler))
         (fun () ->
-           Fiber.parallel_iter ivars ~f:(fun status ->
-             match status with
-             | `Cancelled -> Fiber.return ()
-             | `Pending ivar -> Fiber.Ivar.fill ivar error_result))
+           Fiber.parallel_iter next_ivar ~f:(fun ivar ->
+             Fiber.Ivar.fill ivar error_result))
+  ;;
+
+  let terminate_on_error t ~where f =
+    let* res = collect_first_error ~where f in
+    match res with
+    | Ok x -> Fiber.return x
+    | Error exn ->
+      let* () = terminate t (`Exn exn) in
+      raise exn
   ;;
 
   let terminate_with_error t message info =
@@ -344,6 +381,23 @@ struct
     raise exn
   ;;
 
+  let write_packets t packets =
+    let* res = Chan.write t.chan packets in
+    match res with
+    | `Ok -> Fiber.return `Ok
+    | `Exn exn ->
+      let+ () = terminate t (`Exn exn) in
+      `Closed
+    | `Closed ->
+      let+ () = terminate t `Connection_dead in
+      `Closed
+  ;;
+
+  let write_packets_unit t packets =
+    let+ (_ : [ `Ok | `Closed ]) = write_packets t packets in
+    ()
+  ;;
+
   let create ~chan ~initialize ~on_preemptive_abort =
     let requests = Table.create (module Id) 16 in
     { chan
@@ -351,7 +405,6 @@ struct
     ; next_id = 0
     ; initialize
     ; state = Running
-    ; handshake_received = false
     ; handler = Handler_state.create ()
     ; on_preemptive_abort
     }
@@ -360,18 +413,15 @@ struct
   let prepare_request' conn (id, req) =
     match conn.state with
     | Terminated _ ->
-      let err =
-        let payload =
-          Sexp.record
-            [ "id", Id.to_sexp id; "req", Conv.to_sexp (Conv.record Call.fields) req ]
-        in
-        Response.Error.create
-          ~payload
-          ~message:"request sent while connection is dead"
-          ~kind:Connection_dead
-          ()
+      let payload =
+        Sexp.record
+          [ "id", Id.to_sexp id; "req", Conv.to_sexp (Conv.record Call.fields) req ]
       in
-      Error err
+      Error
+        (connection_dead_error
+           ~payload
+           ~message:"request sent while connection is dead"
+           ())
     | Running ->
       let ivar = Fiber.Ivar.create () in
       (match Table.add conn.requests id (`Pending ivar) with
@@ -385,13 +435,7 @@ struct
     match prepare_request' conn (id, req) with
     | Error e -> Fiber.return (`Completed (Error e))
     | Ok ivar ->
-      let* res = Chan.write conn.chan [ Request (id, req) ] in
-      let* () =
-        match res with
-        | `Ok -> Fiber.return ()
-        | `Exn exn -> terminate conn (`Exn exn)
-        | `Closed -> terminate conn `Connection_dead
-      in
+      let* () = write_packets_unit conn [ Request (id, req) ] in
       Fiber.Ivar.read ivar
   ;;
 
@@ -470,20 +514,11 @@ struct
   let notification (type a) t (stg : a Versioned.notification) (n : a) =
     let* () = Fiber.return () in
     let call = encode_notification t stg n in
-    let payload = Conv.to_sexp (Conv.record Call.fields) call in
-    let* res = Chan.write t.chan [ Notification call ] in
+    let* res = write_packets t [ Notification call ] in
     match res with
     | `Ok -> Fiber.return ()
-    | `Exn exn ->
-      let* () = terminate t (`Exn exn) in
-      raise
-        (Response.Error.E
-           (connection_dead_error
-              ~payload
-              ~message:"connection terminated while sending notification"
-              ()))
     | `Closed ->
-      let* () = terminate t `Connection_dead in
+      let payload = Conv.to_sexp (Conv.record Call.fields) call in
       raise
         (Response.Error.E
            (connection_dead_error
@@ -549,19 +584,16 @@ struct
   end
 
   let no_cancel_raise_connection_dead id = function
-    | `Cancelled -> assert false
+    | `Cancelled -> Code_error.raise "unexpected cancellation" [ "id", Id.to_dyn id ]
     | `Exn exn -> raise exn
     | `Completed s -> s
     | `Connection_dead ->
       let payload = Sexp.record [ "id", Id.to_sexp id ] in
-      let error =
-        Response.Error.create
-          ~kind:Connection_dead
-          ~payload
-          ~message:"Connection terminated. This request will never receive a response."
-          ()
-      in
-      Error error
+      Error
+        (connection_dead_error
+           ~payload
+           ~message:"Connection terminated. This request will never receive a response."
+           ())
   ;;
 
   let request ?id t spec req =
@@ -616,11 +648,7 @@ struct
       let* () = Fiber.return () in
       let pending = List.rev t.pending in
       t.pending <- [];
-      let* res = Chan.write t.client.chan pending in
-      match res with
-      | `Ok -> Fiber.return ()
-      | `Exn exn -> terminate t.client (`Exn exn)
-      | `Closed -> terminate t.client `Connection_dead
+      write_packets_unit t.client pending
     ;;
   end
 
@@ -628,18 +656,13 @@ struct
   let version_menu_id = Id.make (List [ Atom "version menu" ])
 
   let read_packets t packets =
-    let on_error exn =
-      let* () = terminate t (`Exn exn) in
-      raise exn
-    in
     let handle_packet packet =
-      let* res =
-        Fiber.collect_errors (fun () ->
-          match packet with
-          | Packet.Notification n ->
-            if
-              Method.Name.equal n.method_ Procedures.Server_side.abort.decl.method_
-              && not t.handshake_received
+      terminate_on_error t ~where:"packet handler" (fun () ->
+        match packet with
+        | Packet.Notification n ->
+          if Handler_state.is_pre_handshake t.handler
+          then
+            if Method.Name.equal n.method_ Procedures.Server_side.abort.decl.method_
             then (
               match
                 Conv.of_sexp ~version:t.initialize.dune_version Message.sexp n.params
@@ -650,92 +673,79 @@ struct
                   t
                   "fatal: server aborted connection, but couldn't parse reason"
                   [ "reason", Sexp.to_dyn n.params; "error", Conv.dyn_of_error error ])
-            else if not t.handshake_received
-            then
+            else
               terminate_with_error
                 t
                 "received unexpected notification before handshake completed"
                 [ "notification", Call.to_dyn n ]
-            else
-              let* handler = await_handler t in
-              (match handler with
-               | None -> Fiber.return ()
-               | Some handler ->
-                 let* result = V.Handler.handle_notification handler () n in
-                 (match result with
-                  | Error e ->
-                    terminate_with_error
-                      t
-                      "received bad notification from server"
-                      [ "error", Response.Error.to_dyn e; "notification", Call.to_dyn n ]
-                  | Ok () -> Fiber.return ()))
-          | Request (id, req) ->
-            if not t.handshake_received
-            then
-              terminate_with_error
-                t
-                "received unexpected request before handshake completed"
-                [ "id", Id.to_dyn id; "request", Call.to_dyn req ]
-            else
-              let* handler = await_handler t in
-              (match handler with
-               | None -> Fiber.return ()
-               | Some handler ->
-                 let* result =
-                   Fiber.collect_errors (fun () ->
-                     V.Handler.handle_request handler () (id, req))
-                 in
-                 let result =
-                   match result with
-                   | Ok r -> r
-                   | Error [ Response.Error.E t ] -> Error t
-                   | Error exns ->
-                     let payload =
-                       Sexp.List
-                         (List.map exns ~f:(fun exn -> Sexp.Atom (Printexc.to_string exn)))
-                     in
-                     Error
-                       (Response.Error.create
-                          ~payload
-                          ~kind:Code_error
-                          ~message:"unexpected error"
-                          ())
-                 in
-                 let* res = Chan.write t.chan [ Response (id, result) ] in
-                 (match res with
-                  | `Ok -> Fiber.return ()
-                  | `Closed -> terminate t `Connection_dead
-                  | `Exn exn -> terminate t (`Exn exn)))
-          | Response (id, response) ->
-            (match Table.find t.requests id with
-             | Some status ->
-               Table.remove t.requests id;
-               if Id.equal id version_menu_id then t.handshake_received <- true;
-               (match status with
-                | `Pending ivar -> Fiber.Ivar.fill ivar (`Completed response)
-                | `Cancelled -> Fiber.return ())
-             | None ->
-               terminate_with_error
-                 t
-                 "unexpected response"
-                 [ "id", Id.to_dyn id; "response", Response.to_dyn response ]))
-      in
-      match res with
-      | Ok () -> Fiber.return ()
-      | Error [] -> Code_error.raise "packet handler failed with no exception" []
-      | Error (exn :: _) -> on_error exn
+          else
+            let* handler = await_handler t in
+            (match handler with
+             | None -> Fiber.return ()
+             | Some handler ->
+               let* result = V.Handler.handle_notification handler () n in
+               (match result with
+                | Error e ->
+                  terminate_with_error
+                    t
+                    "received bad notification from server"
+                    [ "error", Response.Error.to_dyn e; "notification", Call.to_dyn n ]
+                | Ok () -> Fiber.return ()))
+        | Request (id, req) ->
+          if Handler_state.is_pre_handshake t.handler
+          then
+            terminate_with_error
+              t
+              "received unexpected request before handshake completed"
+              [ "id", Id.to_dyn id; "request", Call.to_dyn req ]
+          else
+            let* handler = await_handler t in
+            (match handler with
+             | None -> Fiber.return ()
+             | Some handler ->
+               let* result =
+                 Fiber.collect_errors (fun () ->
+                   V.Handler.handle_request handler () (id, req))
+               in
+               let result =
+                 match result with
+                 | Ok r -> r
+                 | Error [ Response.Error.E t ] -> Error t
+                 | Error exns ->
+                   let payload =
+                     Sexp.List
+                       (List.map exns ~f:(fun exn -> Sexp.Atom (Printexc.to_string exn)))
+                   in
+                   Error
+                     (Response.Error.create
+                        ~payload
+                        ~kind:Code_error
+                        ~message:"unexpected error"
+                        ())
+               in
+               write_packets_unit t [ Response (id, result) ])
+        | Response (id, response) ->
+          (match Table.find t.requests id with
+           | Some status ->
+             Table.remove t.requests id;
+             if Id.equal id version_menu_id then Handler_state.mark_negotiated t.handler;
+             (match status with
+              | `Pending ivar -> Fiber.Ivar.fill ivar (`Completed response)
+              | `Cancelled -> Fiber.return ())
+           | None ->
+             terminate_with_error
+               t
+               "unexpected response"
+               [ "id", Id.to_dyn id; "response", Response.to_dyn response ]))
     in
-    let* res =
-      Fiber.collect_errors (fun () ->
+    let* () =
+      terminate_on_error t ~where:"read_packets" (fun () ->
         Fiber.parallel_iter packets ~f:(fun packet ->
           match t.state with
           | Running -> handle_packet packet
           | Terminated _ -> Fiber.return ()))
     in
-    match res with
-    | Ok () -> terminate t `Connection_dead
-    | Error [] -> Code_error.raise "read_packets failed with no exception" []
-    | Error (exn :: _) -> on_error exn
+    terminate t `Connection_dead
   ;;
 
   module Handler = struct
@@ -753,21 +763,7 @@ struct
 
     let abort m = raise (Abort (Server_aborted m))
     let default = { log; abort }
-
-    let create ?log ?abort () =
-      let t =
-        let t = default in
-        match log with
-        | None -> t
-        | Some log -> { t with log }
-      in
-      let t =
-        match abort with
-        | None -> t
-        | Some abort -> { t with abort }
-      in
-      t
-    ;;
+    let create ?(log = log) ?(abort = abort) () = { log; abort }
   end
 
   type proc =

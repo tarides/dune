@@ -203,6 +203,11 @@ module Session = struct
         `Closed
     ;;
 
+    let write_unit t packet =
+      let+ (_ : [ `Closed | `Ok ]) = write t packet in
+      ()
+    ;;
+
     let read t =
       let (Chan (chan, s)) = t.chan in
       let module Chan = (val chan) in
@@ -237,11 +242,7 @@ module Session = struct
          | None ->
            let ivar = Fiber.Ivar.create () in
            Table.add_exn t.pending id (Pending_request.create req ivar);
-           let+ () =
-             Fiber.Pool.task t.pool ~f:(fun () ->
-               let+ (_ : [> `Closed | `Ok ]) = write t (Request req) in
-               ())
-           in
+           let+ () = Fiber.Pool.task t.pool ~f:(fun () -> write_unit t (Request req)) in
            ivar)
     ;;
 
@@ -331,8 +332,7 @@ module Session = struct
   let prepare_notification t decl = V.Handler.prepare_notification t.handler decl
 
   let send_notification t { Versioned_intf.Staged.encode } n =
-    let+ (_ : [> `Closed | `Ok ]) = Stage1.write t.base (Notification (encode n)) in
-    ()
+    Stage1.write_unit t.base (Notification (encode n))
   ;;
 
   let raise_connection_dead id =
@@ -433,15 +433,104 @@ module Event = struct
   ;;
 end
 
+module Handler = struct
+  type 's t =
+    { builder : 's Session.t V.Builder.t
+    ; on_terminate : 's Session.Stage1.t -> unit Fiber.t
+    ; on_init : 's Session.Stage1.t -> Initialize.Request.t -> 's Fiber.t
+    ; on_upgrade : 's Session.t -> Menu.t -> unit Fiber.t
+    ; version : int * int
+    }
+
+  let create
+        ?(on_terminate = fun _ -> Fiber.return ())
+        ~on_init
+        ?(on_upgrade = fun _ _ -> Fiber.return ())
+        ~version
+        ()
+    =
+    { builder = V.Builder.create (); on_init; on_terminate; version; on_upgrade }
+  ;;
+
+  let implement_request (t : _ t) = V.Builder.implement_request t.builder
+  let implement_request_with_id (t : _ t) = V.Builder.implement_request_with_id t.builder
+  let implement_notification (t : _ t) = V.Builder.implement_notification t.builder
+  let declare_notification (t : _ t) = V.Builder.declare_notification t.builder
+  let declare_request (t : _ t) = V.Builder.declare_request t.builder
+
+  let implement_poll (t : _ t) (sub : _ Procedures.Poll.t) ~on_poll ~on_cancel =
+    let on_poll session id =
+      let { Session.base; handler = _ } = session in
+      match base.close.state with
+      | `Closing | `Closed -> raise Long_poll.Poll_cancelled
+      | `Open ->
+        let poller = Session.find_or_create_poller session id in
+        let+ res = on_poll session poller in
+        if Long_poll.Poller.cancelled poller
+        then raise Long_poll.Poll_cancelled
+        else (
+          match res with
+          | Some _ -> ()
+          | None ->
+            let (_ : Long_poll.Poller.t option) = Session.cancel_poller session id in
+            ());
+        res
+    in
+    let on_cancel session id =
+      match Session.cancel_poller session id with
+      | None -> Fiber.return () (* XXX log *)
+      | Some poller ->
+        Log.verbose_message
+          "rpc poll request cancelled"
+          [ "id", Dune_rpc.Private.Id.to_dyn id ];
+        let* () = Long_poll.Poller.fire_cancel poller in
+        on_cancel session poller
+    in
+    implement_request t (Procedures.Poll.poll sub) on_poll;
+    implement_notification t (Procedures.Poll.cancel sub) on_cancel
+  ;;
+
+  let implement_long_poll (rpc : _ t) proc source ~equal ~diff =
+    let active_set = Long_poll.Active_set.create () in
+    implement_poll
+      rpc
+      proc
+      ~on_cancel:(fun _session poller ->
+        Long_poll.Active_set.cancel active_set poller;
+        Fiber.return ())
+      ~on_poll:(Long_poll.make_on_poll active_set source ~equal ~diff)
+  ;;
+
+  type registered_procedures = Versioned_intf.registered_procedures =
+    { requests : (Method.Name.t * Method.Version.t list) list
+    ; notifications : (Method.Name.t * Method.Version.t list) list
+    }
+
+  let registered_procedures (t : _ t) = V.Builder.registered_procedures_by_kind t.builder
+
+  module For_tests = struct
+    let implement_poll t poll ~on_poll ~on_cancel =
+      let on_poll session _poller = on_poll session in
+      let on_cancel session _poller = on_cancel session in
+      implement_poll t poll ~on_poll ~on_cancel
+    ;;
+  end
+end
+
 module H = struct
   type 'a stage1 =
-    { builder : 'a Session.t V.Builder.t
-    ; on_init : 'a Session.Stage1.t -> Initialize.Request.t -> 'a Fiber.t
-    ; on_terminate : 'a Session.Stage1.t -> unit Fiber.t
-    ; on_upgrade : 'a Session.t -> Menu.t -> unit Fiber.t
-    ; version : int * int
+    { handler : 'a Handler.t
     ; known_versions : Int.Set.t Method.Name.Map.t
     }
+
+  let of_builder (handler : _ Handler.t) : _ stage1 =
+    let known_versions =
+      V.Builder.registered_procedures handler.builder
+      |> Method.Name.Map.of_list_map_exn ~f:(fun (name, gens) ->
+        name, Int.Set.of_list gens)
+    in
+    { handler; known_versions }
+  ;;
 
   let abort ?payload (session : _ Session.Stage1.t) ~message =
     let open Fiber.O in
@@ -451,15 +540,15 @@ module H = struct
       ; method_ = Method.Name.of_string "notify/abort"
       }
     in
-    let* (_ : [> `Closed | `Ok ]) = Session.Stage1.write session (Notification call) in
+    let* () = Session.Stage1.write_unit session (Notification call) in
     Session.Stage1.close session
   ;;
 
   (* TODO catch and convert dispatch users *)
 
-  let dispatch_notification (type a) (session : a Session.t) meth_ n =
+  let dispatch_notification (type a) (session : a Session.t) (n : Call.t) =
     let kind = Notification in
-    Event.emit (Message { kind; meth_; stage = `Start }) (Session.id session);
+    Event.emit (Message { kind; meth_ = n.method_; stage = `Start }) (Session.id session);
     let+ result = V.Handler.handle_notification session.handler session n in
     let () =
       match result with
@@ -475,49 +564,60 @@ module H = struct
           ]
       | Ok r -> r
     in
-    Event.emit (Message { kind; meth_; stage = `Stop }) (Session.id session)
+    Event.emit (Message { kind; meth_ = n.method_; stage = `Stop }) (Session.id session)
   ;;
 
-  let dispatch_request (type a) (session : a Session.t) meth_ r id =
+  let dispatch_request (type a) (session : a Session.t) (r : Call.t) id =
     let kind = Request id in
-    Event.emit (Message { kind; meth_; stage = `Start }) (Session.id session);
-    let () = Session.Stage1.request_started session.base (id, r) in
-    Fiber.finalize_now
-      (fun () ->
-         let* response =
-           let+ result =
-             Fiber.collect_errors (fun () ->
-               V.Handler.handle_request session.handler session (id, r))
-           in
-           match result with
-           | Ok response -> `Response response
-           | Error
-               [ { Exn_with_backtrace.exn = Long_poll.Poll_cancelled; backtrace = _ } ] ->
-             `Cancelled
-           | Error [ { Exn_with_backtrace.exn = Response.Error.E e; backtrace = _ } ] ->
-             `Response (Error e)
-           | Error xs ->
-             let payload =
-               Sexp.List
-                 (List.map xs ~f:(fun x -> Exn_with_backtrace.to_dyn x |> Sexp.of_dyn))
+    Event.emit (Message { kind; meth_ = r.method_; stage = `Start }) (Session.id session);
+    if Dune_rpc.Private.Id.Map.mem session.base.requests_in_flight id
+    then (
+      let err =
+        Response.Error.create
+          ~kind:Invalid_request
+          ~message:"request with this id is already in flight"
+          ~payload:(Id.to_sexp id)
+          ()
+      in
+      let+ () = Session.Stage1.write_unit session.base (Response (id, Error err)) in
+      Event.emit (Message { kind; meth_ = r.method_; stage = `Stop }) (Session.id session))
+    else (
+      let () = Session.Stage1.request_started session.base (id, r) in
+      Fiber.finalize_now
+        (fun () ->
+           let* response =
+             let+ result =
+               Fiber.collect_errors (fun () ->
+                 V.Handler.handle_request session.handler session (id, r))
              in
-             `Response
-               (Error
-                  (Response.Error.create
-                     ~kind:Code_error
-                     ~message:"server error"
-                     ~payload
-                     ()))
-         in
-         Event.emit (Message { kind; meth_; stage = `Stop }) (Session.id session);
-         match response with
-         | `Cancelled -> Fiber.return ()
-         | `Response response ->
-           let+ (_ : [> `Closed | `Ok ]) =
-             Session.Stage1.write session.base (Response (id, response))
+             match result with
+             | Ok response -> `Response response
+             | Error
+                 [ { Exn_with_backtrace.exn = Long_poll.Poll_cancelled; backtrace = _ } ]
+               -> `Cancelled
+             | Error [ { Exn_with_backtrace.exn = Response.Error.E e; backtrace = _ } ] ->
+               `Response (Error e)
+             | Error xs ->
+               let payload =
+                 Sexp.List
+                   (List.map xs ~f:(fun x -> Exn_with_backtrace.to_dyn x |> Sexp.of_dyn))
+               in
+               `Response
+                 (Error
+                    (Response.Error.create
+                       ~kind:Code_error
+                       ~message:"server error"
+                       ~payload
+                       ()))
            in
-           ())
-      ~finally:(fun () -> Session.Stage1.request_finished session.base id)
+           Event.emit
+             (Message { kind; meth_ = r.method_; stage = `Stop })
+             (Session.id session);
+           match response with
+           | `Cancelled -> Fiber.return ()
+           | `Response response ->
+             Session.Stage1.write_unit session.base (Response (id, response)))
+        ~finally:(fun () -> Session.Stage1.request_finished session.base id))
   ;;
 
   let run_session (type a) (session : a Session.t) =
@@ -539,9 +639,9 @@ module H = struct
              match message with
              | Response resp -> Session.Stage1.response session.base resp
              | Notification n ->
-               dispatch_in_pool (fun () -> dispatch_notification session n.method_ n)
+               dispatch_in_pool (fun () -> dispatch_notification session n)
              | Request (id, r) ->
-               dispatch_in_pool (fun () -> dispatch_request session r.method_ r id)
+               dispatch_in_pool (fun () -> dispatch_request session r id)
            in
            loop ())
     in
@@ -563,12 +663,8 @@ module H = struct
            ~message:
              "Notification unexpected. You must complete version negotiation first."
        | Request (id, call) ->
-         (match Version_negotiation.Request.of_call ~version:t.version call with
-          | Error e ->
-            let+ (_ : [> `Closed | `Ok ]) =
-              Session.Stage1.write session (Response (id, Error e))
-            in
-            ()
+         (match Version_negotiation.Request.of_call ~version:t.handler.version call with
+          | Error e -> Session.Stage1.write_unit session (Response (id, Error e))
           | Ok (Menu client_versions) ->
             (match
                Menu.select_common
@@ -591,10 +687,12 @@ module H = struct
                   let session_version =
                     (Session.Stage1.initialize session).dune_version
                   in
-                  let handler = V.Builder.to_handler t.builder ~session_version ~menu in
+                  let handler =
+                    V.Builder.to_handler t.handler.builder ~session_version ~menu
+                  in
                   session.menu <- Some menu;
                   let session = Session.of_stage1 session handler in
-                  let* () = t.on_upgrade session menu in
+                  let* () = t.handler.on_upgrade session menu in
                   run_session session))))
   ;;
 
@@ -611,19 +709,15 @@ module H = struct
        | Notification _ ->
          abort session ~message:"Notification unexpected. You must initialize first."
        | Request (id, call) ->
-         (match Initialize.Request.of_call ~version:t.version call with
-          | Error e ->
-            let+ (_ : [> `Closed | `Ok ]) =
-              Session.Stage1.write session (Response (id, Error e))
-            in
-            ()
+         (match Initialize.Request.of_call ~version:t.handler.version call with
+          | Error e -> Session.Stage1.write_unit session (Response (id, Error e))
           | Ok init ->
             let protocol_ver = Initialize.Request.protocol_version init in
             if protocol_ver <> Protocol.latest_version
             then
               abort session ~message:"The server and client use incompatible protocols."
             else
-              let* a = t.on_init session init in
+              let* a = t.handler.on_init session init in
               let () = session.state <- Initialized { init; state = a } in
               let response =
                 Ok (Initialize.Response.to_response (Initialize.Response.create ()))
@@ -633,113 +727,11 @@ module H = struct
                | `Closed -> Fiber.return ()
                | `Ok -> negotiate_version t session)))
   ;;
-
-  module Builder = struct
-    type 's t =
-      { builder : 's Session.t V.Builder.t
-      ; on_terminate : 's Session.Stage1.t -> unit Fiber.t
-      ; on_init : 's Session.Stage1.t -> Initialize.Request.t -> 's Fiber.t
-      ; on_upgrade : 's Session.t -> Menu.t -> unit Fiber.t
-      ; version : int * int
-      }
-
-    let to_handler { builder; on_terminate; on_init; version; on_upgrade } : _ stage1 =
-      let known_versions =
-        V.Builder.registered_procedures builder
-        |> Method.Name.Map.of_list_map_exn ~f:(fun (name, gens) ->
-          name, Int.Set.of_list gens)
-      in
-      { builder; on_init; on_terminate; on_upgrade; version; known_versions }
-    ;;
-
-    let create
-          ?(on_terminate = fun _ -> Fiber.return ())
-          ~on_init
-          ?(on_upgrade = fun _ _ -> Fiber.return ())
-          ~version
-          ()
-      =
-      { builder = V.Builder.create (); on_init; on_terminate; version; on_upgrade }
-    ;;
-
-    let implement_request (t : _ t) = V.Builder.implement_request t.builder
-
-    let implement_request_with_id (t : _ t) =
-      V.Builder.implement_request_with_id t.builder
-    ;;
-
-    let implement_notification (t : _ t) = V.Builder.implement_notification t.builder
-    let declare_notification (t : _ t) = V.Builder.declare_notification t.builder
-    let declare_request (t : _ t) = V.Builder.declare_request t.builder
-
-    let implement_poll (t : _ t) (sub : _ Procedures.Poll.t) ~on_poll ~on_cancel =
-      let on_poll session id =
-        let { Session.base; handler = _ } = session in
-        match base.close.state with
-        | `Closing | `Closed -> raise Long_poll.Poll_cancelled
-        | `Open ->
-          let poller = Session.find_or_create_poller session id in
-          let+ res = on_poll session poller in
-          if Long_poll.Poller.cancelled poller
-          then raise Long_poll.Poll_cancelled
-          else (
-            match res with
-            | Some _ -> ()
-            | None ->
-              let (_ : Long_poll.Poller.t option) = Session.cancel_poller session id in
-              ());
-          res
-      in
-      let on_cancel session id =
-        match Session.cancel_poller session id with
-        | None -> Fiber.return () (* XXX log *)
-        | Some poller ->
-          Log.verbose_message
-            "rpc poll request cancelled"
-            [ "id", Dune_rpc.Private.Id.to_dyn id ];
-          let* () = Long_poll.Poller.fire_cancel poller in
-          on_cancel session poller
-      in
-      implement_request t (Procedures.Poll.poll sub) on_poll;
-      implement_notification t (Procedures.Poll.cancel sub) on_cancel
-    ;;
-
-    let implement_long_poll (rpc : _ t) proc source ~equal ~diff =
-      let active_set = Long_poll.Active_set.create () in
-      implement_poll
-        rpc
-        proc
-        ~on_cancel:(fun _session poller ->
-          Long_poll.Active_set.cancel active_set poller;
-          Fiber.return ())
-        ~on_poll:(Long_poll.make_on_poll active_set source ~equal ~diff)
-    ;;
-
-    type registered_procedures =
-      { requests : (Method.Name.t * Method.Version.t list) list
-      ; notifications : (Method.Name.t * Method.Version.t list) list
-      }
-
-    let registered_procedures (t : _ t) =
-      let { V.Builder.requests; notifications } =
-        V.Builder.registered_procedures_by_kind t.builder
-      in
-      { requests; notifications }
-    ;;
-
-    module For_tests = struct
-      let implement_poll t poll ~on_poll ~on_cancel =
-        let on_poll session _poller = on_poll session in
-        let on_cancel session _poller = on_cancel session in
-        implement_poll t poll ~on_poll ~on_cancel
-      ;;
-    end
-  end
 end
 
 type t = Server : 'a H.stage1 -> t
 
-let make (type a) (h : a H.Builder.t) : t = Server (H.Builder.to_handler h)
+let make (type a) (h : a Handler.t) : t = Server (H.of_builder h)
 
 type active_session = Active_session : _ Session.Stage1.t -> active_session
 
@@ -756,7 +748,7 @@ let serve_with_active_sessions
       (module S : Session with type t = s)
       active_sessions
       sessions
-      (Server handler)
+      (Server stage1)
   =
   Fiber.Stream.In.parallel_iter sessions ~f:(fun raw_session ->
     let id = Session.Id.gen () in
@@ -766,8 +758,8 @@ let serve_with_active_sessions
         ~id
         ~pool
         ~name:(S.name raw_session)
-        ~version:handler.version
-        ~on_terminate:handler.on_terminate
+        ~version:stage1.handler.version
+        ~on_terminate:stage1.handler.on_terminate
         (Session.Chan ((module S), raw_session))
     in
     Table.set active_sessions id (Active_session session);
@@ -783,7 +775,7 @@ let serve_with_active_sessions
                   (fun () -> Fiber.Pool.run pool)
                   (fun () ->
                      Fiber.finalize
-                       (fun () -> H.handle handler session)
+                       (fun () -> H.handle stage1 session)
                        ~finally:(fun () -> Session.Stage1.close session)))
              ~on_error:(fun exn ->
                (* TODO report errors in dune_stats as well *)
@@ -818,8 +810,6 @@ module Make (S : Session) = struct
       server
   ;;
 end
-
-module Handler = H.Builder
 
 module Csexp_session = struct
   include Csexp_rpc.Session
